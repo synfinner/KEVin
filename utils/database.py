@@ -80,6 +80,8 @@ collection = db[COLLECTION_NAME]
 
 # Required indexes to support API sort allowlists without forcing
 # collection scans. Keep aligned with ALLOWED_KEV_SORT_FIELDS.
+from utils.search_filters import CASE_INSENSITIVE_COLLATION
+
 REQUIRED_KEV_INDEXES = [
     ("dateAdded", ASCENDING, "idx_dateAdded"),
     ("dueDate", ASCENDING, "idx_dueDate"),
@@ -87,7 +89,31 @@ REQUIRED_KEV_INDEXES = [
     ("vendorProject", ASCENDING, "idx_vendorProject"),
     ("knownRansomwareCampaignUse", ASCENDING, "idx_ransomware"),
     ("openThreatData.adversaries", ASCENDING, "idx_otx_adversaries"),
-    ("openThreatData.communityAdversaries", ASCENDING, "idx_otx_community_adversaries"),
+    (
+        "openThreatData.communityAdversaries",
+        ASCENDING,
+        "idx_otx_community_adversaries",
+    ),
+    # Case-insensitive prefix scans. A non-collated index cannot serve
+    # these comparisons, and $regex with $options "i" cannot use them.
+    (
+        "vendorProject",
+        ASCENDING,
+        "idx_vendorProject_ci",
+        CASE_INSENSITIVE_COLLATION,
+    ),
+    (
+        "openThreatData.adversaries",
+        ASCENDING,
+        "idx_otx_adversaries_ci",
+        CASE_INSENSITIVE_COLLATION,
+    ),
+    (
+        "openThreatData.communityAdversaries",
+        ASCENDING,
+        "idx_otx_community_adversaries_ci",
+        CASE_INSENSITIVE_COLLATION,
+    ),
 ]
 
 
@@ -101,10 +127,15 @@ def ensure_collection_indexes(coll, index_specs):
 
     existing_names = {index["name"] for index in existing_indexes}
 
-    for field, direction, name in index_specs:
+    for spec in index_specs:
+        field, direction, name = spec[0], spec[1], spec[2]
+        collation = spec[3] if len(spec) > 3 else None
         if name not in existing_names:
             try:
-                coll.create_index([(field, direction)], name=name, background=True)
+                options = {"name": name, "background": True}
+                if collation is not None:
+                    options["collation"] = collation
+                coll.create_index([(field, direction)], **options)
             except errors.PyMongoError:
                 # Best effort – if creation fails we simply continue.
                 continue

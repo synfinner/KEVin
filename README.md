@@ -43,6 +43,9 @@ NEGATIVE_CACHE_TIMEOUT=15
 NEGATIVE_CACHE_MAX_ENTRIES=1024
 CACHE_SINGLEFLIGHT_WAIT_SECONDS=0
 CACHE_FILL_LOCK_SECONDS=15
+FILL_LOCK_MAX_INFLIGHT=1024
+MAX_PAGE=100
+MAX_SKIP=2500
 CACHE_TTL_JITTER_RATIO=0.1
 ```
 
@@ -55,14 +58,27 @@ include the hostname used by local health checks and reverse proxies.
 The origin-admission settings are read once at startup. Redis enforces the
 shared per-window limits across workers: `UNCACHED_QUERY_RATE_LIMIT` covers
 list and recent-KEV cache misses, and `POINT_MISS_RATE_LIMIT` covers point,
-RSS, and metrics misses. Cached 2xx and 4xx responses share the same TTL.
-Fill locks (`CACHE_FILL_LOCK_SECONDS`) serialize origin work across workers
-with owner tokens, `CACHE_SINGLEFLIGHT_WAIT_SECONDS` defaults to 0 so a
-contended key fails immediately, and `CACHE_TTL_JITTER_RATIO` spreads expiry with `secrets.randbelow`.
+RSS, and metrics misses. A request that exceeds the budget is rejected
+before a per-key fill lock is created. `FILL_LOCK_MAX_INFLIGHT` (default
+1024) caps how many distinct fills can be open at once. Cached 2xx and 4xx
+responses share the same TTL.
+Fill locks (`CACHE_FILL_LOCK_SECONDS`, default 15) serialize origin work
+across workers with owner tokens. Keep this above `GREENLET_TIMEOUT`
+(default 10). Shortening it toward MongoDB's 5 second query deadline lets a
+second worker start a fill while the first is still running.
+`CACHE_SINGLEFLIGHT_WAIT_SECONDS` defaults to 0 so a contended key fails
+immediately, and `CACHE_TTL_JITTER_RATIO` spreads expiry with
+`secrets.randbelow`.
 High-cardinality `/kev` search and actor variants stay out of Redis; exact
 repeats use a bounded in-process cache.
 Manual point resources also keep at most `NEGATIVE_CACHE_MAX_ENTRIES`
-short-lived local misses as an L1 cache in front of Redis.
+short-lived local misses as an L1 cache in front of Redis. A repeat miss is
+answered from that local entry and does not read Redis again until it expires.
+`/kev` list pages are capped by `MAX_PAGE` (default 100) and `MAX_SKIP`
+(default 2500) so deep pagination cannot walk a large index range.
+`search` and `actor` are case-insensitive prefixes of `vendorProject` and
+threat-actor names. They are not unanchored substring scans. `order` must be
+`asc` or `desc`.
 
 **Set up MongoDB:**
 
@@ -107,7 +123,7 @@ networks:
 - Get new vulns added in the last X days: `/kev/new/7`
 - Pull CISA, MITRE, NVD data for a CVE: `/vuln/<string:cve_id>`
 - Pull just NVD data for a CVE: `/vuln/<string:cve_id>/nvd`
-- Text search KEV data `/kev?search=Microsoft`
+- Prefix-search KEV vendors `/kev?search=Microsoft`
 
 ## Considerations
 
