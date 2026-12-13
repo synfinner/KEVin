@@ -23,11 +23,11 @@ from schema.serializers import (
 from utils.backend_capacity import (
     BackendBusyError,
     BackendTimeoutError,
+    note_query_timeout,
     run_backend_tasks,
 )
 from utils.cache_manager import (
     CacheBackendUnavailable,
-    NEGATIVE_CACHE_TIMEOUT,
     POINT_MISS_RATE_BUCKET,
     POINT_MISS_RATE_LIMIT,
     RATE_LIMIT_WINDOW_SECONDS,
@@ -36,6 +36,10 @@ from utils.cache_manager import (
     cache_manager,
     is_negative_cache_value,
     kev_cache as cache,
+)
+from utils.search_filters import (
+    CASE_INSENSITIVE_COLLATION,
+    case_insensitive_prefix,
 )
 from utils.database import all_vulns_collection, collection
 from utils.sanitizer import (
@@ -50,7 +54,8 @@ load_dotenv()
 # Fields clients are allowed to sort on for KEV listings. Keep in sync with
 # Mongo indexes so we never trigger an expensive collection scan.
 ALLOWED_KEV_SORT_FIELDS = {"dateAdded", "dueDate", "cveID"}
-MAX_PAGE = max(1, int(os.environ.get("MAX_PAGE", "1000")))
+MAX_PAGE = max(1, int(os.environ.get("MAX_PAGE", "100")))
+MAX_SKIP = max(0, int(os.environ.get("MAX_SKIP", "2500")))
 RECENT_KEV_MAX_RESULTS = max(
     1,
     int(os.environ.get("RECENT_KEV_MAX_RESULTS", "500")),
@@ -83,6 +88,7 @@ ALL_KEV_QUERY_PARAMETERS = {
     "search",
     "sort",
 }
+KEV_POINT_QUERY_PARAMETERS = {"references"}
 
 # Timeout in seconds for admitted backend work to finish.
 GREENLET_TIMEOUT = max(1, int(os.environ.get('GREENLET_TIMEOUT', "10")))
@@ -92,11 +98,16 @@ class RecentKevCacheFillBusy(RuntimeError):
     """Signal that another request owns the canonical recent-KEV fill."""
 
 
-def validate_page(page):
-    """Reject non-positive and unbounded pages before MongoDB skip() calls."""
+def validate_page(page, per_page=None):
+    """Reject non-positive pages and clamp how far skip() can walk."""
     if page < 1:
         return None
-    return min(page, MAX_PAGE)
+    bounded_page = min(int(page), MAX_PAGE)
+    if per_page is None:
+        return bounded_page
+    page_size = max(1, int(per_page))
+    max_page_within_skip = (MAX_SKIP // page_size) + 1
+    return min(bounded_page, max(1, max_page_within_skip))
 
 
 def _strict_query_integer(name, default=None):
@@ -135,8 +146,10 @@ def parse_recent_vulnerability_query():
         raise ValueError("Invalid page parameter. Must be a positive integer.")
     if per_page > 100:
         raise ValueError("The 'per_page' parameter cannot exceed 100.")
+    per_page = max(1, per_page)
+    page = validate_page(page, per_page)
 
-    return days, page, max(1, per_page)
+    return days, page, per_page
 
 
 def canonical_recent_vulnerability_query_items():
@@ -215,6 +228,7 @@ def parse_all_kev_query():
     if page is None:
         raise ValueError("Invalid page parameter. Must be a positive integer.")
     per_page = max(1, min(100, per_page))
+    page = validate_page(page, per_page)
 
     sort_param = (
         sanitize_query(request.args.get("sort", "dateAdded")) or ""
@@ -226,7 +240,7 @@ def parse_all_kev_query():
         sanitize_query(request.args.get("order", "desc")) or "desc"
     ).lower()
     if order_param not in {"asc", "desc"}:
-        order_param = "desc"
+        raise ValueError("Unsupported order parameter")
 
     search_query = (
         sanitize_query(request.args.get("search", "")) or ""
@@ -249,6 +263,30 @@ def parse_all_kev_query():
         filter_ransomware,
         actor_query,
     )
+
+
+def parse_references_query():
+    """Return ``pocs`` or None, rejecting unknown and duplicate keys.
+
+    Raises:
+        ValueError: The query string is not the documented references switch.
+    """
+    unknown_parameters = sorted(
+        set(request.args.keys()) - KEV_POINT_QUERY_PARAMETERS
+    )
+    if unknown_parameters:
+        raise ValueError("Unsupported query parameter(s)")
+
+    values = request.args.getlist("references")
+    if not values:
+        return None
+    if len(values) != 1:
+        raise ValueError("Duplicate references query parameters are not allowed")
+
+    references_arg = sanitize_query(values[0])
+    if references_arg != "pocs":
+        raise ValueError("Invalid references parameter")
+    return references_arg
 
 
 def canonical_all_kev_query_items():
@@ -355,8 +393,13 @@ class cveLandResource(BaseResource):
         cache_key = cache_key_func()
 
         try:
-            with cache_manager.singleflight(cache_key) as acquired:
-                if not acquired:
+            with cache_manager.lead_fill(
+                cache_key,
+                POINT_MISS_RATE_BUCKET,
+                POINT_MISS_RATE_LIMIT,
+                RATE_LIMIT_WINDOW_SECONDS,
+            ) as admitted:
+                if not admitted:
                     return self.handle_error("Backend busy", 503)
 
                 try:
@@ -369,17 +412,6 @@ class cveLandResource(BaseResource):
                     return self.make_json_response(cached_data)
 
                 try:
-                    cache_manager.enforce_rate_limit(
-                        POINT_MISS_RATE_BUCKET,
-                        POINT_MISS_RATE_LIMIT,
-                        RATE_LIMIT_WINDOW_SECONDS,
-                    )
-                except OriginRateLimitExceeded:
-                    return self.handle_rate_limit()
-                except CacheBackendUnavailable:
-                    return self.handle_error("Cache temporarily unavailable", 503)
-
-                try:
                     vulnerability = run_backend_tasks(
                         [partial(self.query_vulnerability, sanitized_cve_id)],
                         timeout=GREENLET_TIMEOUT,
@@ -388,7 +420,8 @@ class cveLandResource(BaseResource):
                     return self.handle_error("Backend busy", 503)
                 except BackendTimeoutError:
                     return self.handle_error("Upstream timeout", 504)
-                except PyMongoError:
+                except PyMongoError as exc:
+                    note_query_timeout(exc)
                     return self.handle_error("Backend unavailable", 503)
 
                 if vulnerability:
@@ -404,6 +437,8 @@ class cveLandResource(BaseResource):
                     cache_key,
                     timeout=CVE_LAND_CACHE_TIMEOUT,
                 )
+        except OriginRateLimitExceeded:
+            return self.handle_rate_limit()
         except CacheBackendUnavailable:
             return self.handle_error("Cache temporarily unavailable", 503)
 
@@ -430,7 +465,6 @@ class cveNVDResource(BaseResource):
         include_path=False,
         miss_rate_limit=POINT_MISS_RATE_LIMIT,
         rate_limit_bucket=POINT_MISS_RATE_BUCKET,
-        negative_timeout=NEGATIVE_CACHE_TIMEOUT,
     )
     def get(self, cve_id):
         """
@@ -462,7 +496,8 @@ class cveNVDResource(BaseResource):
             return self.handle_error("Backend busy", 503)
         except BackendTimeoutError:
             return self.handle_error("Upstream timeout", 504)
-        except PyMongoError:
+        except PyMongoError as exc:
+            note_query_timeout(exc)
             return self.handle_error("Backend unavailable", 503)
         if not vulnerability:
             return self.handle_error("Vulnerability not found")
@@ -480,7 +515,6 @@ class cveMitreResource(BaseResource):
         include_path=False,
         miss_rate_limit=POINT_MISS_RATE_LIMIT,
         rate_limit_bucket=POINT_MISS_RATE_BUCKET,
-        negative_timeout=NEGATIVE_CACHE_TIMEOUT,
     )
     def get(self, cve_id):
         """
@@ -512,7 +546,8 @@ class cveMitreResource(BaseResource):
             return self.handle_error("Backend busy", 503)
         except BackendTimeoutError:
             return self.handle_error("Upstream timeout", 504)
-        except PyMongoError:
+        except PyMongoError as exc:
+            note_query_timeout(exc)
             return self.handle_error("Backend unavailable", 503)
         if not vulnerability:
             # If the vulnerability is not found, return a 404 error with a message
@@ -552,13 +587,10 @@ class VulnerabilityResource(BaseResource):
             sanitized_cve_id = normalize_cve_id(cve_id)
         except ValueError:
             return self.handle_error("Invalid CVE ID", 400)
-        # Get the 'references' argument and sanitize it
-        references_raw = request.args.get('references')
-        references_arg = sanitize_query(references_raw)
-        if references_raw is not None and references_arg is None:
-            return self.handle_error("Invalid value for references parameter", 400)
-        if references_arg != "pocs" and references_arg is not None:
-            return self.handle_error("Invalid value for references parameter", 400)
+        try:
+            references_arg = parse_references_query()
+        except ValueError:
+            return self.handle_error("Invalid query parameters", 400)
         try:
             vulnerability = self.load_vulnerability(sanitized_cve_id)
         except CacheBackendUnavailable:
@@ -569,7 +601,8 @@ class VulnerabilityResource(BaseResource):
             return self.handle_error("Backend busy", 503)
         except BackendTimeoutError:
             return self.handle_error("Upstream timeout", 504)
-        except PyMongoError:
+        except PyMongoError as exc:
+            note_query_timeout(exc)
             return self.handle_error("Backend unavailable", 503)
 
         if not vulnerability:
@@ -589,8 +622,13 @@ class VulnerabilityResource(BaseResource):
         if cached_data is not None:
             return cached_data
 
-        with cache_manager.singleflight(cache_key) as acquired:
-            if not acquired:
+        with cache_manager.lead_fill(
+            cache_key,
+            POINT_MISS_RATE_BUCKET,
+            POINT_MISS_RATE_LIMIT,
+            RATE_LIMIT_WINDOW_SECONDS,
+        ) as admitted:
+            if not admitted:
                 raise BackendBusyError("CVE cache fill already in progress")
 
             cached_data = cache_manager.get(cache_key)
@@ -598,12 +636,6 @@ class VulnerabilityResource(BaseResource):
                 return None
             if cached_data is not None:
                 return cached_data
-
-            cache_manager.enforce_rate_limit(
-                POINT_MISS_RATE_BUCKET,
-                POINT_MISS_RATE_LIMIT,
-                RATE_LIMIT_WINDOW_SECONDS,
-            )
 
             vulnerability = run_backend_tasks(
                 [partial(self.query_vulnerability, sanitized_cve_id)],
@@ -656,9 +688,10 @@ class AllKevVulnerabilitiesResource(BaseResource):
         - per_page (int): The number of results per page (default is 25, max is 100).
         - sort (str): The field to sort by (default is "dateAdded").
         - order (str): The sort order, either "asc" or "desc" (default is "desc").
-        - search (str): A search term to filter vulnerabilities.
+          Any other value is rejected.
+        - search (str): Case-insensitive prefix of vendorProject.
         - filter (str): A filter to include only vulnerabilities related to ransomware.
-        - actor (str): A search term to filter vulnerabilities by potential threat actors.
+        - actor (str): Case-insensitive prefix of a threat-actor name.
 
         Returns:
         Response: A JSON response containing pagination info and a list of
@@ -675,29 +708,25 @@ class AllKevVulnerabilitiesResource(BaseResource):
         ) = parse_all_kev_query()
 
         query = {}
+        collation = None
         if search_query:
-            # Escape special characters in the search term even if it is
-            # already sanitized.
-            search_term = re.escape(search_query)
-            query["vendorProject"] = {"$regex": search_term, "$options": "i"}
+            # Prefix range, not an unanchored regex. $regex cannot use the
+            # case-insensitive index that backs this field.
+            query["vendorProject"] = case_insensitive_prefix(search_query)
+            collation = CASE_INSENSITIVE_COLLATION
         if filter_ransomware:
             query["knownRansomwareCampaignUse"] = "Known"
         if actor_query:
-            actor_term = re.escape(actor_query)
+            # Both bounds must match the same array element. Without
+            # $elemMatch, $gte and $lt can be satisfied by two different names.
+            actor_prefix = {
+                "$elemMatch": case_insensitive_prefix(actor_query),
+            }
             query["$or"] = [
-                {
-                    "openThreatData.communityAdversaries": {
-                        "$regex": actor_term,
-                        "$options": "i",
-                    }
-                },
-                {
-                    "openThreatData.adversaries": {
-                        "$regex": actor_term,
-                        "$options": "i",
-                    }
-                },
+                {"openThreatData.communityAdversaries": dict(actor_prefix)},
+                {"openThreatData.adversaries": dict(actor_prefix)},
             ]
+            collation = CASE_INSENSITIVE_COLLATION
 
         sort_order = DESCENDING if order_param == "desc" else ASCENDING
         sort_criteria = [(sort_param, sort_order)]
@@ -705,13 +734,14 @@ class AllKevVulnerabilitiesResource(BaseResource):
         try:
             total_vulns, vulnerabilities = run_backend_tasks(
                 [
-                    partial(self.count_documents, query),
+                    partial(self.count_documents, query, collation),
                     partial(
                         self.fetch_vulnerabilities,
                         query,
                         sort_criteria,
                         page,
                         per_page,
+                        collation,
                     ),
                 ],
                 timeout=GREENLET_TIMEOUT,
@@ -720,7 +750,8 @@ class AllKevVulnerabilitiesResource(BaseResource):
             return self.handle_error("Backend busy", 503)
         except BackendTimeoutError:
             return self.handle_error("Upstream timeout", 504)
-        except PyMongoError:
+        except PyMongoError as exc:
+            note_query_timeout(exc)
             return self.handle_error("Backend unavailable", 503)
 
         total_pages = math.ceil(total_vulns / per_page)
@@ -738,19 +769,29 @@ class AllKevVulnerabilitiesResource(BaseResource):
             }
         )
 
-    def count_documents(self, query):
+    def count_documents(self, query, collation=None):
         """Count matching KEV rows without scanning the full catalog unbound."""
         if query:
-            return collection.count_documents(
-                query,
-                maxTimeMS=MONGO_QUERY_MAX_TIME_MS,
-            )
+            options = {"maxTimeMS": MONGO_QUERY_MAX_TIME_MS}
+            if collation is not None:
+                options["collation"] = collation
+            return collection.count_documents(query, **options)
         return collection.estimated_document_count()
 
-    def fetch_vulnerabilities(self, query, sort_criteria, page, per_page):
+    def fetch_vulnerabilities(
+        self,
+        query,
+        sort_criteria,
+        page,
+        per_page,
+        collation=None,
+    ):
         """Fetch vulnerabilities from the database."""
+        find_options = {}
+        if collation is not None:
+            find_options["collation"] = collation
         cursor = (
-            collection.find(query)
+            collection.find(query, **find_options)
             .sort(sort_criteria)
             .skip((page - 1) * per_page)
             .limit(per_page)
@@ -799,7 +840,8 @@ class RecentKevVulnerabilitiesResource(BaseResource):
             return self.handle_error("Backend busy", 503)
         except BackendTimeoutError:
             return self.handle_error("Upstream timeout", 504)
-        except PyMongoError:
+        except PyMongoError as exc:
+            note_query_timeout(exc)
             return self.handle_error("Backend unavailable", 503)
 
         # The cached maximum-size dataset is safe to reuse for every requested
@@ -816,8 +858,13 @@ class RecentKevVulnerabilitiesResource(BaseResource):
                 days,
             )
 
-        with cache_manager.singleflight(cache_key) as acquired:
-            if not acquired:
+        with cache_manager.lead_fill(
+            cache_key,
+            "recent_kev_miss",
+            UNCACHED_QUERY_RATE_LIMIT,
+            RATE_LIMIT_WINDOW_SECONDS,
+        ) as admitted:
+            if not admitted:
                 raise RecentKevCacheFillBusy(
                     "Recent KEV cache fill already in progress"
                 )
@@ -828,12 +875,6 @@ class RecentKevVulnerabilitiesResource(BaseResource):
                     cached_vulnerabilities,
                     days,
                 )
-
-            cache_manager.enforce_rate_limit(
-                "recent_kev_miss",
-                UNCACHED_QUERY_RATE_LIMIT,
-                RATE_LIMIT_WINDOW_SECONDS,
-            )
 
             cutoff_date_str = (
                 datetime.now(timezone.utc) - timedelta(days=RECENT_KEV_MAX_DAYS)
@@ -955,7 +996,8 @@ class RecentVulnerabilitiesByDaysResource(BaseResource):
             return self.handle_error("Backend busy", 503)
         except BackendTimeoutError:
             return self.handle_error("Upstream timeout", 504)
-        except PyMongoError:
+        except PyMongoError as exc:
+            note_query_timeout(exc)
             return self.handle_error("Backend unavailable", 503)
 
         # Check if recent_vulnerabilities_list is None

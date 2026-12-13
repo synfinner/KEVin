@@ -21,10 +21,10 @@ from utils.database import collection, all_vulns_collection
 from utils.backend_capacity import (
     BackendBusyError,
     BackendTimeoutError,
+    note_query_timeout,
     run_backend_tasks,
 )
 from utils.cache_manager import (
-    NEGATIVE_CACHE_TIMEOUT,
     POINT_MISS_RATE_BUCKET,
     POINT_MISS_RATE_LIMIT,
     kev_cache as cache,
@@ -272,7 +272,8 @@ def rss_feed():
         return jsonify({"error": "Backend busy"}), 503
     except BackendTimeoutError:
         return jsonify({"error": "Backend timeout"}), 504
-    except PyMongoError:
+    except PyMongoError as exc:
+        note_query_timeout(exc)
         return jsonify({"error": "Backend unavailable"}), 503
 
     # Create an RSS feed from the recent KEV Entries
@@ -314,7 +315,8 @@ def get_metrics():
         return jsonify({"error": "Backend busy"}), 503
     except BackendTimeoutError:
         return jsonify({"error": "Backend timeout"}), 504
-    except PyMongoError:
+    except PyMongoError as exc:
+        note_query_timeout(exc)
         return jsonify({"error": "Backend unavailable"}), 503
 
     # Create a dictionary to hold the metrics
@@ -358,7 +360,6 @@ def lookup_one(database_collection, query):
     include_path=False,
     miss_rate_limit=POINT_MISS_RATE_LIMIT,
     rate_limit_bucket=POINT_MISS_RATE_BUCKET,
-    negative_timeout=NEGATIVE_CACHE_TIMEOUT,
 )
 def cve_exist():
     """
@@ -384,7 +385,8 @@ def cve_exist():
         return jsonify({"error": "Backend busy"}), 503
     except BackendTimeoutError:
         return jsonify({"error": "Backend timeout"}), 504
-    except PyMongoError:
+    except PyMongoError as exc:
+        note_query_timeout(exc)
         return jsonify({"error": "Backend unavailable"}), 503
 
     # If the vulnerability is found, return a JSON response indicating that the CVE ID exists in the KEV database
@@ -402,7 +404,6 @@ def cve_exist():
     include_path=False,
     miss_rate_limit=POINT_MISS_RATE_LIMIT,
     rate_limit_bucket=POINT_MISS_RATE_BUCKET,
-    negative_timeout=NEGATIVE_CACHE_TIMEOUT,
 )
 def vulnerability_report(cve_id):
     """
@@ -431,7 +432,8 @@ def vulnerability_report(cve_id):
         return jsonify({"error": "Backend busy"}), 503
     except BackendTimeoutError:
         return jsonify({"error": "Backend timeout"}), 504
-    except PyMongoError:
+    except PyMongoError as exc:
+        note_query_timeout(exc)
         return jsonify({"error": "Backend unavailable"}), 503
     # If the vulnerability is found
     if vulnerability:
@@ -474,7 +476,6 @@ def not_found(e):
     include_path=False,
     miss_rate_limit=POINT_MISS_RATE_LIMIT,
     rate_limit_bucket=POINT_MISS_RATE_BUCKET,
-    negative_timeout=NEGATIVE_CACHE_TIMEOUT,
 )
 def openai_kev():
     """
@@ -501,7 +502,8 @@ def openai_kev():
         return {"error": "Backend busy"}, 503
     except BackendTimeoutError:
         return {"error": "Backend timeout"}, 504
-    except PyMongoError:
+    except PyMongoError as exc:
+        note_query_timeout(exc)
         return {"error": "Backend unavailable"}, 503
     # If the vulnerability is found, serialize it and return it as a JSON response
     if vulnerability:
@@ -523,7 +525,6 @@ def openai_kev():
     include_path=False,
     miss_rate_limit=POINT_MISS_RATE_LIMIT,
     rate_limit_bucket=POINT_MISS_RATE_BUCKET,
-    negative_timeout=NEGATIVE_CACHE_TIMEOUT,
 )
 def openai_vuln():
     """
@@ -553,7 +554,8 @@ def openai_vuln():
         return {"error": "Backend busy"}, 503
     except BackendTimeoutError:
         return {"error": "Backend timeout"}, 504
-    except PyMongoError:
+    except PyMongoError as exc:
+        note_query_timeout(exc)
         return {"error": "Backend unavailable"}, 503
     # If the vulnerability is found, serialize it and return it as a JSON response
     if vulnerability:

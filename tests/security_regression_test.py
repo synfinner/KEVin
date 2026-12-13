@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import importlib
+import logging
 from pathlib import Path
 import re
 import sys
@@ -12,7 +13,7 @@ import xml.etree.ElementTree as element_tree
 from flask import Flask
 from gevent import event, joinall, sleep, spawn
 import pytest
-from pymongo.errors import WaitQueueTimeoutError
+from pymongo.errors import ExecutionTimeout, WaitQueueTimeoutError
 from redis import BlockingConnectionPool
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import MaxConnectionsError
@@ -33,7 +34,10 @@ class MemoryRedis:
         """Initialize an empty in-memory Redis value store."""
         self.values = {}
         self.counters = {}
+        self.hashes = {}
         self.get_calls = 0
+        self.fill_lock_writes = []
+        self.now = 1_700_000_000
 
     def get(self, key):
         """Return a cached byte payload when present."""
@@ -47,6 +51,8 @@ class MemoryRedis:
     def set(self, key, value, nx=False, ex=None):
         """Store a fill-lock value, honoring NX so only one caller wins."""
         del ex
+        if nx and str(key).startswith("fill_"):
+            self.fill_lock_writes.append(str(key))
         if nx and key in self.values:
             return False
         self.values[key] = value
@@ -56,13 +62,73 @@ class MemoryRedis:
         """Drop a fill lock or cached value."""
         return 1 if self.values.pop(key, None) is not None else 0
 
-    def eval(self, _script, _numkeys, key, owner):
-        """Release a fill lock only when the caller still owns it."""
-        current = self.values.get(key)
-        if current in {owner, owner.encode("utf-8") if isinstance(owner, str) else owner}:
-            self.values.pop(key, None)
+    def eval(self, script, numkeys, *keys_and_args):
+        """Mirror the admission, release, and inflight-count scripts."""
+        keys = list(keys_and_args[:numkeys])
+        args = list(keys_and_args[numkeys:])
+        if "-- ADMIT_AND_FILL" in script:
+            return self._admit_fill(keys, args)
+        if "-- RELEASE_FILL" in script:
+            return self._release_fill(keys, args)
+        if "-- COUNT_INFLIGHT" in script:
+            return self._count_inflight(keys[0])
+        raise AssertionError("unexpected redis script")
+
+    def _now_us(self):
+        """Return the test clock as integer microseconds, matching Redis TIME."""
+        return int(self.now * 1_000_000)
+
+    def _prune_inflight(self, key, now_us):
+        """Drop expired inflight owners and return how many remain."""
+        entries = self.hashes.setdefault(key, {})
+        expired = [
+            owner for owner, expiry in entries.items() if int(expiry) <= now_us
+        ]
+        for owner in expired:
+            del entries[owner]
+        return len(entries)
+
+    def _admit_fill(self, keys, args):
+        """Apply the admission script: budget and cap before the fill lock."""
+        fill_key, rate_key, inflight_key = keys
+        limit = int(args[0])
+        owner = args[2]
+        lock_ttl = int(args[3])
+        cap = int(args[4])
+        if fill_key in self.values:
+            return 2
+        now_us = self._now_us()
+        live = self._prune_inflight(inflight_key, now_us)
+        if cap > 0 and live >= cap:
+            return 3
+        if limit > 0:
+            self.counters[rate_key] = self.counters.get(rate_key, 0) + 1
+            if self.counters[rate_key] > limit:
+                return 0
+        self.values[fill_key] = owner
+        self.fill_lock_writes.append(str(fill_key))
+        self.hashes.setdefault(inflight_key, {})[owner] = (
+            now_us + lock_ttl * 1_000_000
+        )
+        return 1
+
+    def _release_fill(self, keys, args):
+        """Delete a fill lock only when the caller still owns it."""
+        fill_key = keys[0]
+        inflight_key = keys[1] if len(keys) > 1 else None
+        owner = args[0]
+        current = self.values.get(fill_key)
+        owner_bytes = owner.encode("utf-8") if isinstance(owner, str) else owner
+        if current in {owner, owner_bytes}:
+            self.values.pop(fill_key, None)
+            if inflight_key is not None:
+                self.hashes.get(inflight_key, {}).pop(owner, None)
             return 1
         return 0
+
+    def _count_inflight(self, key):
+        """Return the unexpired inflight-owner count."""
+        return self._prune_inflight(key, self._now_us())
 
     def pipeline(self, transaction=True):
         """Return a tiny transactional-pipeline test double."""
@@ -461,8 +527,9 @@ def test_all_kev_cache_uses_canonical_validated_query(monkeypatch):
             self.estimate_calls += 1
             return 0
 
-        def find(self, query):
+        def find(self, query, collation=None):
             """Record the filter and return a controllable cursor."""
+            del collation
             cursor = RecordingCursor()
             self.find_calls.append(query)
             self.cursors.append(cursor)
@@ -557,7 +624,8 @@ def test_all_kev_cache_uses_canonical_validated_query(monkeypatch):
     assert admitted_requests == [api_module.GREENLET_TIMEOUT] * 3
     assert memory_redis.get_calls == valid_cache_get_calls
     assert all(
-        options == {"maxTimeMS": 5000}
+        options["maxTimeMS"] == 5000
+        and options["collation"].document == {"locale": "en", "strength": 2}
         for _query, options in kev_collection.count_calls
     )
     assert all(
@@ -581,9 +649,9 @@ def test_all_vulnerability_indexes_cover_recent_query_fields(monkeypatch):
             """Return the currently known index descriptions."""
             return list(self.indexes)
 
-        def create_index(self, keys, name, background):
+        def create_index(self, keys, name, background, collation=None):
             """Record and expose a newly created index."""
-            self.created.append((keys, name, background))
+            self.created.append((keys, name, background, collation))
             self.indexes.append({"name": name})
 
     class FakeDatabase:
@@ -630,7 +698,10 @@ def test_all_vulnerability_indexes_cover_recent_query_fields(monkeypatch):
         sys.modules.pop("utils.database", None)
 
     all_vulnerabilities = fake_client.databases["cveland"].collections["cves"]
-    assert all_vulnerabilities.created == [
+    assert [
+        (keys, name, background)
+        for keys, name, background, _collation in all_vulnerabilities.created
+    ] == [
         (
             [("namespaces.nvd_nist_gov.cve.published", 1)],
             "idx_nvd_published",
@@ -642,6 +713,22 @@ def test_all_vulnerability_indexes_cover_recent_query_fields(monkeypatch):
             True,
         ),
     ]
+    kev_indexes = fake_client.databases["kev"].collections["vulns"]
+    case_insensitive = {
+        name: collation
+        for _keys, name, _background, collation in kev_indexes.created
+        if name.endswith("_ci")
+    }
+    assert set(case_insensitive) == {
+        "idx_vendorProject_ci",
+        "idx_otx_adversaries_ci",
+        "idx_otx_community_adversaries_ci",
+    }
+    assert all(
+        collation is not None
+        and collation.document == {"locale": "en", "strength": 2}
+        for collation in case_insensitive.values()
+    )
 
 
 def test_cached_error_tuple_preserves_http_status(monkeypatch):
@@ -1782,8 +1869,9 @@ def test_actor_filter_escapes_regex_metacharacters(monkeypatch):
             """Return no matches for the captured filter."""
             return 0
 
-        def find(self, query):
+        def find(self, query, collation=None):
             """Record the filter and return an empty cursor."""
+            del collation
             self.find_calls.append(query)
             return RecordingCursor()
 
@@ -1811,7 +1899,9 @@ def test_actor_filter_escapes_regex_metacharacters(monkeypatch):
 
     assert response.status_code == 200
     actor_clause = kev_collection.find_calls[0]["$or"][0]
-    assert actor_clause["openThreatData.communityAdversaries"]["$regex"] == r"apt\-1"
+    assert actor_clause["openThreatData.communityAdversaries"] == {
+        "$elemMatch": {"$gte": "apt-1", "$lt": "apt-1\uffff"},
+    }
 
 
 def test_recent_nvd_serializer_omits_full_namespaces():
@@ -1888,3 +1978,453 @@ def test_rss_and_metrics_use_admitted_bounded_lookups():
     assert "estimated_document_count()" in source
     assert ".max_time_ms(MONGO_QUERY_MAX_TIME_MS)" in source
     assert "collection.count_documents({})" not in source
+
+
+class _ChainCursor:
+    """Stand in for a PyMongo cursor that records nothing."""
+
+    def sort(self, *_args, **_kwargs):
+        """Ignore sort."""
+        return self
+
+    def skip(self, *_args, **_kwargs):
+        """Ignore skip."""
+        return self
+
+    def limit(self, *_args, **_kwargs):
+        """Ignore limit."""
+        return self
+
+    def max_time_ms(self, *_args, **_kwargs):
+        """Ignore the server deadline."""
+        return self
+
+    def collation(self, *_args, **_kwargs):
+        """Ignore a cursor-level collation."""
+        return self
+
+    def __iter__(self):
+        """Return no documents."""
+        return iter(())
+
+
+class _RecordingCollection:
+    """Capture list and point queries issued by schema resources."""
+
+    def __init__(self):
+        """Start with empty query logs."""
+        self.find_calls = []
+        self.count_calls = []
+        self.find_one_calls = []
+        self.estimate_calls = 0
+
+    def find(self, query, collation=None):
+        """Record one find and return an empty cursor."""
+        self.find_calls.append((query, collation))
+        return _ChainCursor()
+
+    def count_documents(self, query, **kwargs):
+        """Record one count and return no matches."""
+        self.count_calls.append((query, kwargs))
+        return 0
+
+    def estimated_document_count(self):
+        """Record an unfiltered catalog estimate."""
+        self.estimate_calls += 1
+        return 0
+
+    def find_one(self, query):
+        """Record a point lookup and return a miss."""
+        self.find_one_calls.append(query)
+        return None
+
+
+def _load_schema_with_collection(monkeypatch, collection):
+    """Import schema.api against an in-memory Redis and the given collection."""
+    fake_database = types.ModuleType("utils.database")
+    fake_database.collection = collection
+    fake_database.all_vulns_collection = collection
+    monkeypatch.setitem(sys.modules, "utils.database", fake_database)
+    cache_module = importlib.import_module("utils.cache_manager")
+    memory_redis = MemoryRedis()
+    monkeypatch.setattr(
+        cache_module,
+        "cache_manager",
+        cache_module.CacheManager(memory_redis),
+    )
+    sys.modules.pop("schema.api", None)
+    sys.modules.pop("kevin", None)
+    return importlib.import_module("schema.api"), memory_redis
+
+
+def test_local_negative_cache_answers_before_redis(monkeypatch):
+    """A remembered miss is served from the process cache without another GET."""
+    cache_module = importlib.import_module("utils.cache_manager")
+    memory_redis = MemoryRedis()
+    monkeypatch.setattr(
+        cache_module,
+        "apply_ttl_jitter",
+        lambda timeout, **_kwargs: timeout,
+    )
+    manager = cache_module.CacheManager(memory_redis)
+
+    manager.remember_negative("cve_data_CVE-2026-0001", timeout=180)
+    reads_after_store = memory_redis.get_calls
+
+    assert cache_module.is_negative_cache_value(
+        manager.get("cve_data_CVE-2026-0001")
+    )
+    assert memory_redis.get_calls == reads_after_store
+
+
+def test_positive_cache_write_replaces_a_local_negative(monkeypatch):
+    """A later successful fill is not hidden by the local miss entry."""
+    cache_module = importlib.import_module("utils.cache_manager")
+    memory_redis = MemoryRedis()
+    monkeypatch.setattr(
+        cache_module,
+        "apply_ttl_jitter",
+        lambda timeout, **_kwargs: timeout,
+    )
+    manager = cache_module.CacheManager(memory_redis)
+    cache_key = "cve_data_CVE-2026-0001"
+    payload = {"cveID": "CVE-2026-0001"}
+
+    manager.remember_negative(cache_key, timeout=180)
+    manager.set(cache_key, payload, timeout=180)
+
+    assert manager.get(cache_key) == payload
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "references=pocs&references=pocs",
+        "references=pocs&nonce=1",
+        "nonce=1",
+        "references=nope",
+    ],
+)
+def test_kev_point_rejects_noncanonical_references_query(monkeypatch, query):
+    """KEV point lookups reject unknown, duplicate, and invalid references."""
+    collection = _RecordingCollection()
+    try:
+        api_module, _memory_redis = _load_schema_with_collection(
+            monkeypatch,
+            collection,
+        )
+        resource = api_module.VulnerabilityResource()
+        app = Flask(__name__)
+        with app.test_request_context(f"/kev/CVE-2026-0001?{query}"):
+            response = resource.get("CVE-2026-0001")
+    finally:
+        sys.modules.pop("schema.api", None)
+        sys.modules.pop("kevin", None)
+
+    assert response.status_code == 400
+    assert response.get_json() == {"message": "Invalid query parameters"}
+    assert collection.find_one_calls == []
+
+
+def test_invalid_kev_sort_order_is_rejected(monkeypatch):
+    """An unsupported order is a client error, not a silent rewrite to desc."""
+    collection = _RecordingCollection()
+    try:
+        api_module, memory_redis = _load_schema_with_collection(
+            monkeypatch,
+            collection,
+        )
+        resource = api_module.AllKevVulnerabilitiesResource()
+        app = Flask(__name__)
+        gets_before_invalid = memory_redis.get_calls
+        with app.test_request_context("/kev?order=sideways"):
+            response = resource.get()
+        gets_after_invalid = memory_redis.get_calls
+        invalid_finds = list(collection.find_calls)
+        with app.test_request_context("/kev?order=DESC"):
+            accepted = resource.get()
+    finally:
+        sys.modules.pop("schema.api", None)
+        sys.modules.pop("kevin", None)
+
+    assert response.status_code == 400
+    assert response.get_json() == {"message": "Invalid query parameters"}
+    assert invalid_finds == []
+    assert gets_after_invalid == gets_before_invalid
+    assert accepted.status_code == 200
+
+
+def test_cache_decorator_rejects_unused_negative_timeout():
+    """Decorated 404s keep the route TTL, so the unused argument is gone."""
+    cache_module = importlib.import_module("utils.cache_manager")
+
+    with pytest.raises(TypeError):
+        cache_module.kev_cache(negative_timeout=1)
+
+    for relative_path in ("utils/cache_manager.py", "schema/api.py", "kevin.py"):
+        assert "negative_timeout" not in (ROOT / relative_path).read_text()
+
+
+def test_fill_lock_default_outlives_the_greenlet_deadline():
+    """Fill locks stay longer than the backend deadline so owners cannot overlap."""
+    cache_source = (ROOT / "utils" / "cache_manager.py").read_text()
+    api_source = (ROOT / "schema" / "api.py").read_text()
+
+    assert 'os.getenv("CACHE_FILL_LOCK_SECONDS", "15")' in cache_source
+    assert "os.environ.get('GREENLET_TIMEOUT', \"10\")" in api_source
+
+
+def test_rate_limited_cache_miss_does_not_create_a_fill_lock(monkeypatch):
+    """A 429 is decided before any per-key fill lock is written."""
+    monkeypatch.setenv("REDIS_IP", "localhost")
+    cache_module = importlib.import_module("utils.cache_manager")
+    memory_redis = MemoryRedis()
+    monkeypatch.setattr(
+        cache_module,
+        "cache_manager",
+        cache_module.CacheManager(memory_redis),
+    )
+
+    def query_items():
+        """Give each CVE its own cache identity."""
+        from flask import request as flask_request
+
+        return [("cve", flask_request.args.getlist("cve"))]
+
+    @cache_module.kev_cache(
+        timeout=30,
+        key_prefix="admit_before_lock",
+        query_string=query_items,
+        miss_rate_limit=1,
+        rate_limit_bucket="admit_before_lock",
+    )
+    def load_cve():
+        """Return a cacheable miss payload."""
+        return {"ok": True}, 200
+
+    app = Flask(__name__)
+    app.add_url_rule("/admit", view_func=load_cve)
+    client = app.test_client()
+
+    first = client.get("/admit?cve=CVE-2026-0001")
+    memory_redis.fill_lock_writes.clear()
+    rejected = client.get("/admit?cve=CVE-2026-0002")
+    retried = client.get("/admit?cve=CVE-2026-0002")
+    metrics = getattr(cache_module.cache_manager, "admission_metrics", None)
+
+    assert first.status_code == 200
+    assert rejected.status_code == 429
+    assert retried.status_code == 429
+    assert rejected.get_json() == {"error": "Origin rate limit exceeded"}
+    assert memory_redis.fill_lock_writes == []
+    assert not any(str(key).startswith("fill_") for key in memory_redis.values)
+    assert metrics is not None
+    snapshot = metrics()
+    assert snapshot["fills_admitted"] >= 1
+    assert snapshot["fills_rate_limited"] >= 1
+    assert snapshot["redis_commands"] >= 1
+
+
+def test_distinct_in_flight_fills_are_capped(monkeypatch):
+    """Distinct misses stop creating fill locks once the in-flight cap is full."""
+    monkeypatch.setenv("REDIS_IP", "localhost")
+    cache_module = importlib.import_module("utils.cache_manager")
+    monkeypatch.setattr(
+        cache_module,
+        "FILL_LOCK_MAX_INFLIGHT",
+        1,
+        raising=False,
+    )
+    memory_redis = MemoryRedis()
+    manager = cache_module.CacheManager(memory_redis)
+    monkeypatch.setattr(cache_module, "cache_manager", manager)
+    started = event.Event()
+    release = event.Event()
+
+    def query_items():
+        """Keep the two misses on different fill keys."""
+        from flask import request as flask_request
+
+        return [("cve", flask_request.args.getlist("cve"))]
+
+    @cache_module.kev_cache(
+        timeout=30,
+        key_prefix="inflight_cap",
+        query_string=query_items,
+        miss_rate_limit=10,
+        rate_limit_bucket="inflight_cap",
+    )
+    def load_cve():
+        """Hold the first fill open so the cap can reject the next key."""
+        from flask import request as flask_request
+
+        if flask_request.args.get("cve") == "CVE-2026-0001":
+            started.set()
+            release.wait(timeout=1)
+        return {"ok": True}, 200
+
+    app = Flask(__name__)
+    app.add_url_rule("/capped", view_func=load_cve)
+    client = app.test_client()
+    first = spawn(lambda: client.get("/capped?cve=CVE-2026-0001"))
+    assert started.wait(timeout=1)
+    try:
+        second = client.get("/capped?cve=CVE-2026-0002")
+        counter = getattr(manager, "fill_inflight_count", None)
+        assert second.status_code == 503
+        assert second.get_json() == {"error": "Origin temporarily busy"}
+        assert len(memory_redis.fill_lock_writes) == 1
+        assert counter is not None and counter() == 1
+    finally:
+        release.set()
+        first.join(timeout=1)
+
+    assert first.value.status_code == 200
+    released = client.get("/capped?cve=CVE-2026-0002")
+    assert released.status_code == 200
+
+
+def test_inflight_expiry_keeps_subsecond_precision():
+    """A fill record stays live until the lock TTL elapses, not the previous second."""
+    cache_module = importlib.import_module("utils.cache_manager")
+    memory_redis = MemoryRedis()
+    memory_redis.now = 1000.5
+    manager = cache_module.CacheManager(memory_redis)
+
+    manager._admit_and_lock("cve_data_fraction", "fraction_bucket", None, 1)
+    memory_redis.now = 1015.0
+    assert manager.fill_inflight_count() == 1
+    memory_redis.now = 1015.5
+    assert manager.fill_inflight_count() == 0
+
+    for script in (
+        cache_module.ADMIT_AND_FILL_LOCK_SCRIPT,
+        cache_module.COUNT_INFLIGHT_SCRIPT,
+    ):
+        assert "time_parts[2]" in script
+        assert "1000000" in script
+
+
+def test_admit_script_creates_the_fill_lock_only_after_budget_checks():
+    """The admission script charges the budget and the cap before SET NX."""
+    source = (ROOT / "utils" / "cache_manager.py").read_text()
+
+    assert "-- ADMIT_AND_FILL" in source
+    start = source.index("-- ADMIT_AND_FILL")
+    script = source[start:source.index('"""', start)]
+    assert "math.random" not in script
+    assert script.index("INCR") < script.index("SET")
+    assert script.index("SET") < script.index("HSET")
+    release_at = source.index("-- RELEASE_FILL")
+    release_script = source[release_at:source.index('"""', release_at)]
+    assert 'redis.call("get"' in release_script or "redis.call('get'" in release_script
+    assert "del" in release_script
+
+
+def test_kev_text_filters_are_collated_prefix_ranges(monkeypatch):
+    """Search and actor filters are case-insensitive prefixes, not regex scans."""
+    collection = _RecordingCollection()
+    try:
+        api_module, _memory_redis = _load_schema_with_collection(
+            monkeypatch,
+            collection,
+        )
+        resource = api_module.AllKevVulnerabilitiesResource()
+        app = Flask(__name__)
+        with app.test_request_context("/kev?search=micro&actor=apt-1"):
+            response = resource.get()
+    finally:
+        sys.modules.pop("schema.api", None)
+        sys.modules.pop("kevin", None)
+
+    assert response.status_code == 200
+    query, collation = collection.find_calls[0]
+    assert "$regex" not in str(query)
+    assert query["vendorProject"] == {"$gte": "micro", "$lt": "micro\uffff"}
+    actor_fields = {
+        next(iter(clause)): next(iter(clause.values())) for clause in query["$or"]
+    }
+    assert actor_fields == {
+        "openThreatData.communityAdversaries": {
+            "$elemMatch": {"$gte": "apt-1", "$lt": "apt-1\uffff"},
+        },
+        "openThreatData.adversaries": {
+            "$elemMatch": {"$gte": "apt-1", "$lt": "apt-1\uffff"},
+        },
+    }
+    assert collation is not None
+    assert collation.document == {"locale": "en", "strength": 2}
+    _count_query, count_options = collection.count_calls[0]
+    assert count_options["maxTimeMS"] == 5000
+    assert count_options["collation"].document == {"locale": "en", "strength": 2}
+
+
+def test_public_list_pages_bound_skip_work(monkeypatch):
+    """Deep pages are clamped before skip can walk a huge index range."""
+    collection = _RecordingCollection()
+    try:
+        api_module, _memory_redis = _load_schema_with_collection(
+            monkeypatch,
+            collection,
+        )
+        resource = api_module.AllKevVulnerabilitiesResource()
+        app = Flask(__name__)
+        with app.test_request_context("/kev?page=5000&per_page=100"):
+            response = resource.get()
+        with app.test_request_context("/vuln/published?days=7&page=5000&per_page=100"):
+            published = api_module.RecentVulnerabilitiesByDaysResource(
+                query_type="published"
+            ).get()
+    finally:
+        sys.modules.pop("schema.api", None)
+        sys.modules.pop("kevin", None)
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert api_module.MAX_PAGE <= 100
+    assert api_module.MAX_SKIP <= 2500
+    assert body["page"] <= api_module.MAX_PAGE
+    assert (body["page"] - 1) * body["per_page"] <= api_module.MAX_SKIP
+    assert published.status_code == 200
+    published_body = published.get_json()
+    published_page = published_body["pagination"]["currentPage"]
+    published_size = published_body["pagination"]["resultsPerPage"]
+    assert (published_page - 1) * published_size <= api_module.MAX_SKIP
+
+
+def test_cached_max_time_ms_expiry_is_logged(monkeypatch, caplog):
+    """A Mongo deadline expiry is logged without echoing the query."""
+    monkeypatch.setenv("REDIS_IP", "localhost")
+    cache_module = importlib.import_module("utils.cache_manager")
+    monkeypatch.setattr(
+        cache_module,
+        "cache_manager",
+        cache_module.CacheManager(MemoryRedis()),
+    )
+
+    def timed_out():
+        """Raise the server-side maxTimeMS error."""
+        raise ExecutionTimeout("maximum time limit for vendorProject")
+
+    app = Flask(__name__)
+    app.add_url_rule(
+        "/timed-out",
+        view_func=cache_module.kev_cache(timeout=30, key_prefix="deadline")(timed_out),
+    )
+
+    with caplog.at_level(logging.ERROR):
+        response = app.test_client().get("/timed-out")
+
+    assert response.status_code == 503
+    assert response.get_json() == {"error": "Backend temporarily unavailable"}
+    assert "maxTimeMS" in caplog.text
+    assert "vendorProject" not in caplog.text
+
+
+def test_mongo_timeouts_are_logged_on_public_handlers():
+    """Every public Mongo error handler can record a maxTimeMS expiry."""
+    for relative_path in ("schema/api.py", "kevin.py", "utils/cache_manager.py"):
+        source = (ROOT / relative_path).read_text()
+        assert source.count("except PyMongoError as exc:") == source.count(
+            "note_query_timeout(exc)"
+        )

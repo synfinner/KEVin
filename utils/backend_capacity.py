@@ -1,9 +1,14 @@
 """Fail-fast admission control for MongoDB work executed by gevent workers."""
 
+import logging
 import os
 
 from gevent import joinall, spawn
 from gevent.lock import BoundedSemaphore
+from pymongo.errors import ExecutionTimeout
+
+
+logger = logging.getLogger(__name__)
 
 
 MONGO_MAX_POOL_SIZE = max(1, int(os.getenv("MONGO_MAX_POOL_SIZE", "20")))
@@ -101,3 +106,16 @@ BACKEND_CAPACITY = BackendCapacity(MAX_BACKEND_CONCURRENCY)
 def run_backend_tasks(tasks, timeout=BACKEND_TIMEOUT):
     """Run database callables through the shared per-worker capacity limit."""
     return BACKEND_CAPACITY.run_tasks(tasks, timeout=timeout)
+
+
+def note_query_timeout(exc: BaseException) -> None:
+    """Log when MongoDB kills a query at its deadline.
+
+    The exception text can include the caller's filter, so only a fixed
+    message is recorded.
+
+    Args:
+        exc: The database error raised while a request was admitted.
+    """
+    if isinstance(exc, ExecutionTimeout):
+        logger.error("MongoDB query exceeded maxTimeMS")
