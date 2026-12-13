@@ -74,11 +74,15 @@ class MemoryRedis:
             return self._count_inflight(keys[0])
         raise AssertionError("unexpected redis script")
 
-    def _prune_inflight(self, key, now):
+    def _now_us(self):
+        """Return the test clock as integer microseconds, matching Redis TIME."""
+        return int(self.now * 1_000_000)
+
+    def _prune_inflight(self, key, now_us):
         """Drop expired inflight owners and return how many remain."""
         entries = self.hashes.setdefault(key, {})
         expired = [
-            owner for owner, expiry in entries.items() if int(expiry) <= now
+            owner for owner, expiry in entries.items() if int(expiry) <= now_us
         ]
         for owner in expired:
             del entries[owner]
@@ -93,7 +97,8 @@ class MemoryRedis:
         cap = int(args[4])
         if fill_key in self.values:
             return 2
-        live = self._prune_inflight(inflight_key, self.now)
+        now_us = self._now_us()
+        live = self._prune_inflight(inflight_key, now_us)
         if cap > 0 and live >= cap:
             return 3
         if limit > 0:
@@ -102,7 +107,9 @@ class MemoryRedis:
                 return 0
         self.values[fill_key] = owner
         self.fill_lock_writes.append(str(fill_key))
-        self.hashes.setdefault(inflight_key, {})[owner] = self.now + lock_ttl
+        self.hashes.setdefault(inflight_key, {})[owner] = (
+            now_us + lock_ttl * 1_000_000
+        )
         return 1
 
     def _release_fill(self, keys, args):
@@ -121,7 +128,7 @@ class MemoryRedis:
 
     def _count_inflight(self, key):
         """Return the unexpired inflight-owner count."""
-        return self._prune_inflight(key, self.now)
+        return self._prune_inflight(key, self._now_us())
 
     def pipeline(self, transaction=True):
         """Return a tiny transactional-pipeline test double."""
@@ -1893,8 +1900,7 @@ def test_actor_filter_escapes_regex_metacharacters(monkeypatch):
     assert response.status_code == 200
     actor_clause = kev_collection.find_calls[0]["$or"][0]
     assert actor_clause["openThreatData.communityAdversaries"] == {
-        "$gte": "apt-1",
-        "$lt": "apt-1\uffff",
+        "$elemMatch": {"$gte": "apt-1", "$lt": "apt-1\uffff"},
     }
 
 
@@ -2278,6 +2284,27 @@ def test_distinct_in_flight_fills_are_capped(monkeypatch):
     assert released.status_code == 200
 
 
+def test_inflight_expiry_keeps_subsecond_precision():
+    """A fill record stays live until the lock TTL elapses, not the previous second."""
+    cache_module = importlib.import_module("utils.cache_manager")
+    memory_redis = MemoryRedis()
+    memory_redis.now = 1000.5
+    manager = cache_module.CacheManager(memory_redis)
+
+    manager._admit_and_lock("cve_data_fraction", "fraction_bucket", None, 1)
+    memory_redis.now = 1015.0
+    assert manager.fill_inflight_count() == 1
+    memory_redis.now = 1015.5
+    assert manager.fill_inflight_count() == 0
+
+    for script in (
+        cache_module.ADMIT_AND_FILL_LOCK_SCRIPT,
+        cache_module.COUNT_INFLIGHT_SCRIPT,
+    ):
+        assert "time_parts[2]" in script
+        assert "1000000" in script
+
+
 def test_admit_script_creates_the_fill_lock_only_after_budget_checks():
     """The admission script charges the budget and the cap before SET NX."""
     source = (ROOT / "utils" / "cache_manager.py").read_text()
@@ -2319,10 +2346,11 @@ def test_kev_text_filters_are_collated_prefix_ranges(monkeypatch):
     }
     assert actor_fields == {
         "openThreatData.communityAdversaries": {
-            "$gte": "apt-1",
-            "$lt": "apt-1\uffff",
+            "$elemMatch": {"$gte": "apt-1", "$lt": "apt-1\uffff"},
         },
-        "openThreatData.adversaries": {"$gte": "apt-1", "$lt": "apt-1\uffff"},
+        "openThreatData.adversaries": {
+            "$elemMatch": {"$gte": "apt-1", "$lt": "apt-1\uffff"},
+        },
     }
     assert collation is not None
     assert collation.document == {"locale": "en", "strength": 2}

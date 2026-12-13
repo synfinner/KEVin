@@ -717,7 +717,11 @@ class AllKevVulnerabilitiesResource(BaseResource):
         if filter_ransomware:
             query["knownRansomwareCampaignUse"] = "Known"
         if actor_query:
-            actor_prefix = case_insensitive_prefix(actor_query)
+            # Both bounds must match the same array element. Without
+            # $elemMatch, $gte and $lt can be satisfied by two different names.
+            actor_prefix = {
+                "$elemMatch": case_insensitive_prefix(actor_query),
+            }
             query["$or"] = [
                 {"openThreatData.communityAdversaries": dict(actor_prefix)},
                 {"openThreatData.adversaries": dict(actor_prefix)},

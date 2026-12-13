@@ -99,12 +99,12 @@ if redis.call('EXISTS', fill_key) == 1 then
 end
 
 local time_parts = redis.call('TIME')
-local now = tonumber(time_parts[1])
+local now_us = tonumber(time_parts[1]) * 1000000 + tonumber(time_parts[2])
 local owners = redis.call('HGETALL', inflight_key)
 local live = 0
 for i = 1, #owners, 2 do
     local expiry = tonumber(owners[i + 1]) or 0
-    if expiry <= now then
+    if expiry <= now_us then
         redis.call('HDEL', inflight_key, owners[i])
     else
         live = live + 1
@@ -133,7 +133,7 @@ if not redis.call('SET', fill_key, owner, 'NX', 'EX', lock_ttl) then
     return 2
 end
 
-redis.call('HSET', inflight_key, owner, tostring(now + lock_ttl))
+redis.call('HSET', inflight_key, owner, tostring(now_us + lock_ttl * 1000000))
 redis.call('EXPIRE', inflight_key, lock_ttl)
 return 1
 """
@@ -147,12 +147,12 @@ return 0
 """
 COUNT_INFLIGHT_SCRIPT = """-- COUNT_INFLIGHT
 local time_parts = redis.call('TIME')
-local now = tonumber(time_parts[1])
+local now_us = tonumber(time_parts[1]) * 1000000 + tonumber(time_parts[2])
 local owners = redis.call('HGETALL', KEYS[1])
 local live = 0
 for i = 1, #owners, 2 do
     local expiry = tonumber(owners[i + 1]) or 0
-    if expiry <= now then
+    if expiry <= now_us then
         redis.call('HDEL', KEYS[1], owners[i])
     else
         live = live + 1
