@@ -12,6 +12,7 @@ import xml.etree.ElementTree as element_tree
 
 from flask import Flask
 from gevent import event, joinall, sleep, spawn
+import msgspec
 import pytest
 from pymongo.errors import ExecutionTimeout, WaitQueueTimeoutError
 from redis import BlockingConnectionPool
@@ -1814,7 +1815,7 @@ def test_legacy_cache_checksum_uses_constant_time_compare(monkeypatch):
     """Legacy envelopes still reject tampering without a string inequality."""
     cache_module = importlib.import_module("utils.cache_manager")
     value = {"cveID": "CVE-2026-0001"}
-    legacy = cache_module.orjson.dumps(
+    legacy = msgspec.json.encode(
         {
             "value": value,
             "checksum": cache_module.generate_checksum(value),
@@ -1822,7 +1823,7 @@ def test_legacy_cache_checksum_uses_constant_time_compare(monkeypatch):
     )
     assert cache_module.deserialize_cache_entry(legacy) == value
 
-    tampered = cache_module.orjson.dumps(
+    tampered = msgspec.json.encode(
         {
             "value": {"cveID": "CVE-2026-9999"},
             "checksum": cache_module.generate_checksum(value),
@@ -2428,3 +2429,167 @@ def test_mongo_timeouts_are_logged_on_public_handlers():
         assert source.count("except PyMongoError as exc:") == source.count(
             "note_query_timeout(exc)"
         )
+
+
+def _load_kevin_module(monkeypatch):
+    """Import kevin with the database module stubbed out (no MongoDB needed)."""
+    fake_database = types.ModuleType("utils.database")
+    fake_database.collection = None
+    fake_database.all_vulns_collection = None
+    monkeypatch.setitem(sys.modules, "utils.database", fake_database)
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://kevin.gtfkd.com")
+    monkeypatch.setenv("TRUSTED_HOSTS", "kevin.gtfkd.com,localhost")
+    monkeypatch.delitem(sys.modules, "kevin", raising=False)
+    monkeypatch.delitem(sys.modules, "schema.api", raising=False)
+    return importlib.import_module("kevin")
+
+
+def _msgspec_provider_app(monkeypatch):
+    """Build a minimal Flask app that uses the application's JSON provider."""
+    kevin_module = _load_kevin_module(monkeypatch)
+    app = Flask(__name__)
+    app.json_provider_class = kevin_module.MsgspecProvider
+    app.json = app.json_provider_class(app)
+    return app
+
+
+def test_msgspec_provider_matches_previous_datetime_format(monkeypatch):
+    """Naive and UTC datetimes keep the '+00:00' suffix; other offsets are unchanged."""
+    from datetime import timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    app = _msgspec_provider_app(monkeypatch)
+    naive = datetime(2026, 12, 17, 16, 42, 5, 123456)
+    payload = {
+        "naive": naive,
+        "naive_whole_seconds": datetime(2026, 1, 2, 3, 4, 5),
+        "utc": naive.replace(tzinfo=timezone.utc),
+        "utc_whole_seconds": datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+        "zero_offset": naive.replace(tzinfo=timezone(timedelta(0))),
+        "plus_0530": naive.replace(tzinfo=timezone(timedelta(hours=5, minutes=30))),
+        "los_angeles": naive.replace(tzinfo=ZoneInfo("America/Los_Angeles")),
+        "nested": [{"when": naive}, (naive.replace(tzinfo=timezone.utc),)],
+    }
+    with app.app_context():
+        encoded = app.json.loads(app.json.dumps(payload))
+
+    assert encoded["naive"] == "2026-12-17T16:42:05.123456+00:00"
+    assert encoded["naive_whole_seconds"] == "2026-01-02T03:04:05+00:00"
+    assert encoded["utc"] == "2026-12-17T16:42:05.123456+00:00"
+    assert encoded["utc_whole_seconds"] == "2026-01-02T03:04:05+00:00"
+    assert encoded["zero_offset"] == "2026-12-17T16:42:05.123456+00:00"
+    assert encoded["plus_0530"] == "2026-12-17T16:42:05.123456+05:30"
+    assert encoded["los_angeles"] == "2026-12-17T16:42:05.123456-08:00"
+    assert encoded["nested"] == [
+        {"when": "2026-12-17T16:42:05.123456+00:00"},
+        ["2026-12-17T16:42:05.123456+00:00"],
+    ]
+
+
+def test_msgspec_provider_encodes_decimal_markup_and_bson_int64(monkeypatch):
+    """Decimal, Markup, and BSON Int64 serialize as they did before."""
+    from decimal import Decimal
+
+    from bson.int64 import Int64
+    from markupsafe import Markup
+
+    app = _msgspec_provider_app(monkeypatch)
+    with app.app_context():
+        encoded = app.json.dumps(
+            {
+                "decimal": Decimal("1.50"),
+                "markup": Markup("<b>x</b>"),
+                "int64": Int64(5),
+            }
+        )
+        assert app.json.loads(encoded) == {
+            "decimal": "1.50",
+            "markup": "<b>x</b>",
+            "int64": 5,
+        }
+        assert isinstance(app.json.dumps({"a": 1}), str)
+        assert app.json.loads(b'{"a": 1}') == {"a": 1}
+        with pytest.raises(TypeError):
+            app.json.dumps({"bad": object()})
+
+
+def test_msgspec_provider_jsonify_response(monkeypatch):
+    """jsonify returns compact UTF-8 JSON with the application/json content type."""
+    from decimal import Decimal
+
+    from bson.int64 import Int64
+    from flask import jsonify
+
+    app = _msgspec_provider_app(monkeypatch)
+    with app.test_request_context():
+        response = jsonify(
+            {
+                "cveID": "CVE-2026-0001",
+                "seen": datetime(2026, 12, 17, 16, 42, 5),
+                "score": Decimal("9.8"),
+                "count": Int64(3),
+                "text": "é",
+            }
+        )
+
+    assert response.status_code == 200
+    assert response.content_type == "application/json"
+    assert response.get_data() == (
+        '{"cveID":"CVE-2026-0001","seen":"2026-12-17T16:42:05+00:00",'
+        '"score":"9.8","count":3,"text":"é"}'
+    ).encode("utf-8")
+
+
+def test_cache_entries_round_trip_with_msgspec():
+    """Current and legacy cache entries round-trip, including BSON values."""
+    from bson import ObjectId
+    from bson.int64 import Int64
+
+    cache_module = importlib.import_module("utils.cache_manager")
+    value = {
+        "_id": ObjectId("656565656565656565656565"),
+        "count": Int64(7),
+        "seen": datetime(2026, 12, 17, 16, 42, 5),
+        "items": [{"b": 2, "a": "é"}, 1.5, None, True],
+    }
+    expected = {
+        "_id": "656565656565656565656565",
+        "count": 7,
+        "seen": "2026-12-17T16:42:05",
+        "items": [{"b": 2, "a": "é"}, 1.5, None, True],
+    }
+
+    entry = cache_module.serialize_cache_entry(value)
+    assert entry.startswith(cache_module.CACHE_ENVELOPE_PREFIX)
+    assert cache_module.deserialize_cache_entry(entry) == expected
+
+    tampered = entry[:-1] + (b"0" if entry[-1:] != b"0" else b"1")
+    with pytest.raises(ValueError):
+        cache_module.deserialize_cache_entry(tampered)
+
+    legacy = msgspec.json.encode(
+        {"value": expected, "checksum": cache_module.generate_checksum(expected)}
+    )
+    assert cache_module.deserialize_cache_entry(legacy) == expected
+
+
+def test_cache_keys_are_stable_for_equivalent_arguments():
+    """Cache keys ignore dict ordering and stay distinct for different arguments."""
+    cache_module = importlib.import_module("utils.cache_manager")
+    first = cache_module.build_cache_key(
+        "kev",
+        "module.func",
+        {"method_args": ("CVE-2026-0001",), "kwargs": {"b": 2, "a": 1}},
+    )
+    second = cache_module.build_cache_key(
+        "kev",
+        "module.func",
+        {"kwargs": {"a": 1, "b": 2}, "method_args": ("CVE-2026-0001",)},
+    )
+    other = cache_module.build_cache_key(
+        "kev",
+        "module.func",
+        {"method_args": ("CVE-2026-0002",), "kwargs": {"a": 1, "b": 2}},
+    )
+    assert first == second
+    assert first != other

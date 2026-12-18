@@ -13,8 +13,9 @@ import secrets
 import threading
 import time
 
-import orjson
+import msgspec
 from bson import ObjectId
+from bson.int64 import Int64
 from flask import Response, has_request_context, make_response, request
 from gevent.lock import Semaphore
 from pymongo.errors import PyMongoError
@@ -246,15 +247,20 @@ def build_cache_key(prefix_value, func_identity, cache_context=None):
 
     if method_args:
         args_hash = hashlib.sha256(
-            orjson.dumps(make_orjson_safe(method_args), option=orjson.OPT_SORT_KEYS)
+            msgspec.json.encode(
+                make_json_safe(method_args),
+                enc_hook=_msgspec_enc_hook,
+                order="sorted",
+            )
         ).hexdigest()
         key_parts.append(f"args_{args_hash}")
 
     if kwargs:
         kwargs_hash = hashlib.sha256(
-            orjson.dumps(
-                make_orjson_safe(dict(sorted(kwargs.items()))),
-                option=orjson.OPT_SORT_KEYS,
+            msgspec.json.encode(
+                make_json_safe(dict(sorted(kwargs.items()))),
+                enc_hook=_msgspec_enc_hook,
+                order="sorted",
             )
         ).hexdigest()
         key_parts.append(f"kwargs_{kwargs_hash}")
@@ -266,14 +272,22 @@ def build_cache_key(prefix_value, func_identity, cache_context=None):
 
     return sanitize_cache_key("_".join(key_parts))
 
-def make_orjson_safe(obj):
+
+def _msgspec_enc_hook(obj):
+    """Encode BSON Int64 values as plain integers, matching the previous encoder."""
+    if isinstance(obj, Int64):
+        return int(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def make_json_safe(obj):
     """
-    Recursively convert ObjectId and datetime to str/isoformat for orjson compatibility.
+    Recursively convert ObjectId and datetime to str/isoformat for JSON compatibility.
     """
     if isinstance(obj, dict):
-        return {k: make_orjson_safe(v) for k, v in obj.items()}
+        return {k: make_json_safe(v) for k, v in obj.items()}
     elif isinstance(obj, list):
-        return [make_orjson_safe(i) for i in obj]
+        return [make_json_safe(i) for i in obj]
     elif isinstance(obj, ObjectId):
         return str(obj)
     elif isinstance(obj, datetime):
@@ -283,21 +297,29 @@ def make_orjson_safe(obj):
 
 def generate_checksum(data):
     """
-    Generate a checksum for the given data using orjson for serialization.
+    Generate a checksum for the given data using msgspec for serialization.
     Ensures consistent, canonical output for hashing.
     """
     if isinstance(data, str):
         data_bytes = data.encode("utf-8")
     else:
-        safe_data = make_orjson_safe(data)
-        data_bytes = orjson.dumps(safe_data, option=orjson.OPT_SORT_KEYS)
+        safe_data = make_json_safe(data)
+        data_bytes = msgspec.json.encode(
+            safe_data,
+            enc_hook=_msgspec_enc_hook,
+            order="sorted",
+        )
     return hashlib.sha256(data_bytes).hexdigest()
 
 
 def serialize_cache_entry(value):
     """Serialize one integrity-protected value without duplicating its JSON."""
-    safe_value = make_orjson_safe(value)
-    value_bytes = orjson.dumps(safe_value, option=orjson.OPT_SORT_KEYS)
+    safe_value = make_json_safe(value)
+    value_bytes = msgspec.json.encode(
+        safe_value,
+        enc_hook=_msgspec_enc_hook,
+        order="sorted",
+    )
     checksum = hashlib.sha256(value_bytes).hexdigest().encode("ascii")
     return CACHE_ENVELOPE_PREFIX + checksum + b":" + value_bytes
 
@@ -313,11 +335,11 @@ def deserialize_cache_entry(cached_data):
         generated_checksum = hashlib.sha256(value_bytes).hexdigest().encode("ascii")
         if not hmac.compare_digest(generated_checksum, stored_checksum):
             raise ValueError("Cache integrity check failed.")
-        return orjson.loads(value_bytes)
+        return msgspec.json.decode(value_bytes)
 
     # Legacy entries remain readable during rolling deployments and naturally
     # disappear when their existing TTL expires.
-    legacy_entry = orjson.loads(cached_data)
+    legacy_entry = msgspec.json.decode(cached_data)
     value = legacy_entry.get("value")
     stored_checksum = legacy_entry.get("checksum")
     generated_checksum = generate_checksum(value)
