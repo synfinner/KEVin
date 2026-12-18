@@ -21,7 +21,7 @@ WORKDIR /app
 # keeps the pip 25.0.1 installer, whose vendored CA bundle predates the
 # emSign distrust.
 COPY requirements.txt .
-RUN python -m pip install --no-cache-dir --upgrade "pip==26.3" \
+RUN python -m pip install --no-cache-dir --upgrade "pip==26.3.1" \
     && python -m pip install --no-cache-dir -r requirements.txt
 
 # Copy the application code

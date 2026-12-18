@@ -5,11 +5,16 @@ monkey.patch_all()
 
 
 # Standard Library Imports
-import os
 import logging
+import os
+from datetime import datetime, timezone
+from decimal import Decimal
 
 # Third-Party Library Imports
+from bson.int64 import Int64
 from dotenv import load_dotenv
+import msgspec
+from flask.json.provider import JSONProvider
 from flask import Flask, jsonify, render_template, request, Response, send_from_directory
 from flask_restful import Api
 from flask_compress import Compress
@@ -47,8 +52,6 @@ from schema.api import (
 )
 from schema.serializers import serialize_vulnerability, serialize_all_vulnerability
 
-# Load the flask_orjson extension
-from flask_orjson import OrjsonProvider
 
 logging.basicConfig(level=logging.ERROR)
 logger = logging.getLogger(__name__)
@@ -73,11 +76,63 @@ TRUSTED_HOSTS = {
     if host.strip()
 }
 
+
+def _normalize_datetimes(obj):
+    """Return obj with naive and UTC datetimes rendered with a "+00:00" suffix.
+
+    msgspec encodes datetime values natively and never passes them to
+    enc_hook, so naive datetimes (assumed UTC) and UTC-aware datetimes are
+    converted to ISO 8601 strings ending in "+00:00" before encoding. This
+    preserves the response format clients already receive. Other offsets keep
+    msgspec's native ISO 8601 output.
+    """
+    if isinstance(obj, datetime):
+        if obj.tzinfo is None:
+            return obj.isoformat() + "+00:00"
+        if obj.utcoffset() == timezone.utc.utcoffset(None):
+            return obj.replace(tzinfo=None).isoformat() + "+00:00"
+        return obj
+    if isinstance(obj, dict):
+        return {_normalize_datetimes(k) if isinstance(k, datetime) else k: _normalize_datetimes(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_normalize_datetimes(item) for item in obj]
+    return obj
+
+
+def _msgspec_enc_hook(obj):
+    """Convert types that msgspec does not encode natively."""
+    if isinstance(obj, Int64):
+        return int(obj)
+    if isinstance(obj, Decimal):
+        return str(obj)
+    if hasattr(obj, "__html__"):
+        return str(obj.__html__())
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+class MsgspecProvider(JSONProvider):
+    """Flask JSON provider backed by msgspec.
+
+    Naive and UTC datetimes are serialized with a "+00:00" suffix, and
+    Decimal, Markup, and BSON Int64 values are converted by _msgspec_enc_hook.
+    """
+
+    def dumps(self, obj, **kwargs):
+        """Serialize obj to a JSON string."""
+        return msgspec.json.encode(
+            _normalize_datetimes(obj),
+            enc_hook=_msgspec_enc_hook,
+        ).decode("utf-8")
+
+    def loads(self, s, **kwargs):
+        """Deserialize JSON text or UTF-8 bytes."""
+        return msgspec.json.decode(s)
+
+
 # Initialize the Flask app and the Flask-RESTful API
 app = Flask(__name__)
-# Set the JSON provider to ORJSONProvider
-app.json_provider_class = OrjsonProvider
-# set app.json to the json_provider_class. This makes the app use ORJSONProvider for JSON serialization.
+# Use msgspec for JSON serialization of API responses.
+app.json_provider_class = MsgspecProvider
 app.json = app.json_provider_class(app)
 api = Api(app)
 
