@@ -1,6 +1,6 @@
 # Python 3.12.16. This multi-arch index digest is the python:3.12-slim
-# image published 2026-12-19 (Debian trixie).
-FROM python:3.12.16-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
+# image published 2026-12-23 (Debian trixie).
+FROM python:3.12.16-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 # Set environment variables to prevent Python from writing pyc files and buffering stdout/stderr
 ENV PYTHONDONTWRITEBYTECODE=1
