@@ -26,7 +26,7 @@ pluggy==1.7.0
 pymongo==4.20.3
 pytest==9.2.0
 python-dateutil==4.0.0
-python-dotenv==1.2.4
+python-dotenv==1.2.5
 python-snappy==0.7.3
 pytz==2026.6
 redis==8.2.1
