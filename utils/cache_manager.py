@@ -185,6 +185,17 @@ def is_negative_cache_value(value):
     return isinstance(value, dict) and value.get("kevin_negative") is True
 
 
+def _clone_cached_result(value):
+    """Copy a cached Flask response so later mutation cannot poison repeats."""
+    if isinstance(value, Response):
+        return Response(
+            response=value.get_data(),
+            status=value.status_code,
+            headers=value.headers,
+        )
+    return value
+
+
 def apply_ttl_jitter(timeout, key=None, ratio=None, rng=None):
     """Add a CSPRNG-bounded positive spread to a cache TTL."""
     del key
@@ -727,7 +738,7 @@ class CacheManager:
                 self._local_repeat_entries.pop(safe_key, None)
                 return None
             self._local_repeat_entries.move_to_end(safe_key)
-            return value
+            return _clone_cached_result(value)
 
     def remember_local_repeat(self, key, value, timeout=None):
         """Remember one uncached response without writing a Redis key."""
@@ -742,7 +753,10 @@ class CacheManager:
             ]
             for stored_key in expired:
                 self._local_repeat_entries.pop(stored_key, None)
-            self._local_repeat_entries[safe_key] = (now + ttl, value)
+            self._local_repeat_entries[safe_key] = (
+                now + ttl,
+                _clone_cached_result(value),
+            )
             self._local_repeat_entries.move_to_end(safe_key)
             while len(self._local_repeat_entries) > self.local_repeat_max_entries:
                 self._local_repeat_entries.popitem(last=False)

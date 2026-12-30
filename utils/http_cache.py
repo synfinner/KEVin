@@ -3,6 +3,7 @@
 import hashlib
 
 from flask import request
+from werkzeug.http import unquote_etag
 
 PUBLIC_CACHE_CONTROL = (
     "public, max-age=300, stale-while-revalidate=60, stale-if-error=600"
@@ -69,13 +70,29 @@ def apply_http_cache_headers(response):
     if not 200 <= status < 300:
         return response
 
-    response.headers["ETag"] = strong_etag_for_body(response.get_data())
+    etag = strong_etag_for_body(response.get_data())
+    response.headers["ETag"] = etag
     response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
-    response.make_conditional(request)
-    if response.status_code == 304:
+    if _if_none_match_matches(etag):
+        response.status_code = 304
         response.set_data(b"")
         response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
-    elif response.status_code >= 400:
-        response.headers["Cache-Control"] = UNCACHEABLE_CACHE_CONTROL
-        response.headers.pop("ETag", None)
     return response
+
+
+def _if_none_match_matches(etag: str) -> bool:
+    """Return whether If-None-Match matches the current strong validator.
+
+    Args:
+        etag: Quoted strong ETag for the uncompressed body.
+
+    Returns:
+        True when the request validator matches or is ``*``.
+    """
+    requested = request.if_none_match
+    if not requested:
+        return False
+    current, _weak = unquote_etag(etag)
+    if "*" in requested:
+        return True
+    return bool(current) and requested.contains_weak(current)

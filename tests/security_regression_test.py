@@ -2924,7 +2924,7 @@ def test_public_get_replaces_an_etag_that_does_not_match_the_body(monkeypatch):
 
 
 def test_failed_if_match_is_not_cacheable(monkeypatch):
-    """A 412 from If-Match must not be stored by shared caches."""
+    """If-Match is ignored so a mismatched validator cannot freeze a 412."""
     client, _memory_redis, _cache_module = _load_public_kevin_client(monkeypatch)
     try:
         response = client.get(
@@ -2938,8 +2938,38 @@ def test_failed_if_match_is_not_cacheable(monkeypatch):
         sys.modules.pop("kevin", None)
         sys.modules.pop("schema.api", None)
 
-    assert response.status_code == 412
-    assert response.headers["Cache-Control"] == "no-store"
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == PUBLIC_CACHE_CONTROL
+    assert response.get_json() == {"In_KEV": False}
+
+
+def test_conditional_get_does_not_poison_local_repeat_cache(monkeypatch):
+    """A 304 on an uncached list variant must not empty the next local hit."""
+    client, _memory_redis, _cache_module = _load_public_kevin_client(
+        monkeypatch,
+        collection=_RecordingCollection(),
+    )
+    try:
+        first = client.get(
+            "/kev?search=microsoft",
+            headers={
+                "Host": "localhost",
+                "If-None-Match": "*",
+            },
+        )
+        second = client.get(
+            "/kev?search=microsoft",
+            headers={"Host": "localhost"},
+        )
+    finally:
+        sys.modules.pop("kevin", None)
+        sys.modules.pop("schema.api", None)
+
+    assert first.status_code == 304
+    assert first.get_data() == b""
+    assert second.status_code == 200
+    assert second.get_json()["vulnerabilities"] == []
+    assert second.headers["Cache-Control"] == PUBLIC_CACHE_CONTROL
 
 
 def test_refresh_invalidates_origin_cache_without_dropping_rate_limits(monkeypatch):
