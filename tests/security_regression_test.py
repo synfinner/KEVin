@@ -2593,3 +2593,281 @@ def test_cache_keys_are_stable_for_equivalent_arguments():
     )
     assert first == second
     assert first != other
+
+
+PUBLIC_CACHE_CONTROL = (
+    "public, max-age=300, stale-while-revalidate=60, stale-if-error=600"
+)
+
+
+class _EmptyLookupCollection:
+    """Return no documents for public point and RSS lookups."""
+
+    def find_one(self, _query):
+        """Return a cacheable miss."""
+        return None
+
+    def find(self, *_args, **_kwargs):
+        """Return an empty cursor for list and RSS reads."""
+        return _ChainCursor()
+
+
+def _load_public_kevin_client(monkeypatch, collection=None):
+    """Import kevin against an in-memory Redis and a fake Mongo collection."""
+    fake_collection = collection or _EmptyLookupCollection()
+    fake_database = types.ModuleType("utils.database")
+    fake_database.collection = fake_collection
+    fake_database.all_vulns_collection = fake_collection
+    monkeypatch.setitem(sys.modules, "utils.database", fake_database)
+    cache_module = importlib.import_module("utils.cache_manager")
+    memory_redis = MemoryRedis()
+    monkeypatch.setattr(
+        cache_module,
+        "cache_manager",
+        cache_module.CacheManager(memory_redis),
+    )
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://kevin.gtfkd.com")
+    monkeypatch.setenv("TRUSTED_HOSTS", "kevin.gtfkd.com,localhost")
+    sys.modules.pop("kevin", None)
+    sys.modules.pop("schema.api", None)
+    kevin_module = importlib.import_module("kevin")
+    return kevin_module.app.test_client(), memory_redis, cache_module
+
+
+def _strong_etag_for(response):
+    """Return the quoted SHA-256 ETag for the uncompressed response body."""
+    import hashlib
+
+    digest = hashlib.sha256(response.get_data()).hexdigest()
+    return f'"{digest}"'
+
+
+def test_public_exists_get_returns_strong_etag_of_serialized_body(monkeypatch):
+    """A successful /kev/exists GET carries a strong hash of the JSON body."""
+    client, _memory_redis, _cache_module = _load_public_kevin_client(monkeypatch)
+    try:
+        response = client.get(
+            "/kev/exists?cve=CVE-2026-0001",
+            headers={"Host": "localhost"},
+        )
+    finally:
+        sys.modules.pop("kevin", None)
+        sys.modules.pop("schema.api", None)
+
+    assert response.status_code == 200
+    assert response.get_json() == {"In_KEV": False}
+    assert response.headers["ETag"] == _strong_etag_for(response)
+    assert not response.headers["ETag"].startswith("W/")
+
+
+def test_matching_if_none_match_returns_304_with_empty_body(monkeypatch):
+    """If-None-Match that matches the current ETag returns 304 and no body."""
+    client, _memory_redis, _cache_module = _load_public_kevin_client(monkeypatch)
+    try:
+        first = client.get(
+            "/kev/exists?cve=CVE-2026-0001",
+            headers={"Host": "localhost"},
+        )
+        second = client.get(
+            "/kev/exists?cve=CVE-2026-0001",
+            headers={
+                "Host": "localhost",
+                "If-None-Match": first.headers["ETag"],
+            },
+        )
+        mismatch = client.get(
+            "/kev/exists?cve=CVE-2026-0001",
+            headers={
+                "Host": "localhost",
+                "If-None-Match": '"not-the-current-etag"',
+            },
+        )
+    finally:
+        sys.modules.pop("kevin", None)
+        sys.modules.pop("schema.api", None)
+
+    assert first.status_code == 200
+    assert second.status_code == 304
+    assert second.get_data() == b""
+    assert second.headers["ETag"] == first.headers["ETag"]
+    assert mismatch.status_code == 200
+    assert mismatch.get_json() == {"In_KEV": False}
+
+
+def test_cached_public_response_stores_etag_and_still_returns_304(monkeypatch):
+    """A Redis cache hit keeps the stored ETag and still honors If-None-Match."""
+    client, memory_redis, cache_module = _load_public_kevin_client(monkeypatch)
+    try:
+        first = client.get(
+            "/kev/exists?cve=CVE-2026-0001",
+            headers={"Host": "localhost"},
+        )
+        cached_headers = []
+        for payload in memory_redis.values.values():
+            if not isinstance(payload, (bytes, bytearray)):
+                continue
+            try:
+                value = cache_module.deserialize_cache_entry(payload)
+            except Exception:
+                continue
+            if isinstance(value, dict) and "headers" in value:
+                cached_headers.append(value["headers"])
+        second = client.get(
+            "/kev/exists?cve=CVE-2026-0001",
+            headers={
+                "Host": "localhost",
+                "If-None-Match": first.headers["ETag"],
+            },
+        )
+    finally:
+        sys.modules.pop("kevin", None)
+        sys.modules.pop("schema.api", None)
+
+    assert first.status_code == 200
+    assert any(
+        headers.get("ETag") == first.headers["ETag"] for headers in cached_headers
+    )
+    assert second.status_code == 304
+    assert second.get_data() == b""
+
+
+def test_successful_public_get_sets_stale_cache_control(monkeypatch):
+    """Successful JSON and RSS GETs advertise the public stale cache policy."""
+    client, _memory_redis, _cache_module = _load_public_kevin_client(monkeypatch)
+    try:
+        exists = client.get(
+            "/kev/exists?cve=CVE-2026-0001",
+            headers={"Host": "localhost"},
+        )
+        rss = client.get("/rss", headers={"Host": "localhost"})
+        homepage = client.get("/", headers={"Host": "localhost"})
+    finally:
+        sys.modules.pop("kevin", None)
+        sys.modules.pop("schema.api", None)
+
+    assert exists.status_code == 200
+    assert exists.headers["Cache-Control"] == PUBLIC_CACHE_CONTROL
+    assert rss.status_code == 200
+    assert rss.headers["Cache-Control"] == PUBLIC_CACHE_CONTROL
+    assert rss.headers["ETag"] == _strong_etag_for(rss)
+    assert homepage.status_code == 200
+    assert homepage.headers.get("Cache-Control") != PUBLIC_CACHE_CONTROL
+
+
+def test_public_errors_and_rate_limits_are_not_cacheable(monkeypatch):
+    """Client errors, misses, and 429 responses must not be stored by caches."""
+    client, _memory_redis, _cache_module = _load_public_kevin_client(monkeypatch)
+    api_module = importlib.import_module("schema.api")
+    monkeypatch.setattr(api_module, "POINT_MISS_RATE_LIMIT", 1)
+    try:
+        bad_request = client.get(
+            "/kev/exists?cve=CVE-2026-0001&nonce=1",
+            headers={"Host": "localhost"},
+        )
+        missing = client.get(
+            "/kev/CVE-2026-9999",
+            headers={"Host": "localhost"},
+        )
+        limited = client.get(
+            "/kev/CVE-2026-9998",
+            headers={"Host": "localhost"},
+        )
+        untrusted = client.get("/", headers={"Host": "evil.example"})
+    finally:
+        sys.modules.pop("kevin", None)
+        sys.modules.pop("schema.api", None)
+
+    for response in (bad_request, missing, limited, untrusted):
+        assert response.headers["Cache-Control"] == "no-store"
+        assert "ETag" not in response.headers
+    assert bad_request.status_code == 400
+    assert missing.status_code == 404
+    assert limited.status_code == 429
+    assert untrusted.status_code == 400
+
+
+def test_cloudflare_purge_skips_when_token_is_missing(monkeypatch):
+    """Refresh continues and makes no Cloudflare call when the token is unset."""
+    purge_module = importlib.import_module("utils.cloudflare_purge")
+    calls = []
+
+    def unexpected_post(*_args, **_kwargs):
+        """Fail if a purge request is sent without a configured token."""
+        calls.append(True)
+        raise AssertionError("purge requested without a token")
+
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    monkeypatch.setattr(purge_module.requests, "post", unexpected_post)
+
+    assert purge_module.purge_kevin_cache() is False
+    assert calls == []
+
+
+def test_cloudflare_purge_failure_does_not_break_refresh(monkeypatch, caplog):
+    """A Cloudflare error is logged and swallowed so refresh still succeeds."""
+    purge_module = importlib.import_module("utils.cloudflare_purge")
+
+    def failing_post(*_args, **_kwargs):
+        """Simulate a Cloudflare API outage."""
+        raise purge_module.requests.RequestException("cloudflare unavailable")
+
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "test-purge-token")
+    monkeypatch.setattr(purge_module.requests, "post", failing_post)
+
+    refresh_finished = {"ok": False}
+
+    def refresh():
+        """Stand in for a successful KEV data refresh."""
+        refresh_finished["ok"] = True
+        purge_module.purge_kevin_cache()
+        return "refreshed"
+
+    with caplog.at_level(logging.WARNING):
+        result = refresh()
+
+    assert result == "refreshed"
+    assert refresh_finished["ok"] is True
+    assert "cloudflare" in caplog.text.lower()
+    assert "test-purge-token" not in caplog.text
+
+
+def test_cloudflare_purge_posts_hostname_prefixes(monkeypatch):
+    """A configured token purges the KEVin API prefixes in the configured zone."""
+    purge_module = importlib.import_module("utils.cloudflare_purge")
+    captured = {}
+
+    class SuccessResponse:
+        """Stand in for a successful Cloudflare purge response."""
+
+        status_code = 200
+
+        def json(self):
+            """Return the Cloudflare success envelope."""
+            return {"success": True}
+
+    def capture_post(url, headers=None, json=None, timeout=None):
+        """Record the purge request without contacting Cloudflare."""
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return SuccessResponse()
+
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "test-purge-token")
+    monkeypatch.setattr(purge_module.requests, "post", capture_post)
+
+    assert purge_module.purge_kevin_cache() is True
+    assert captured["url"] == (
+        "https://api.cloudflare.com/client/v4/zones/"
+        "3aa021b5267f8aaefe963324423203f7/purge_cache"
+    )
+    assert captured["headers"]["Authorization"] == "Bearer test-purge-token"
+    assert captured["json"]["prefixes"] == [
+        "kevin.gtfkd.com/kev",
+        "kevin.gtfkd.com/api/kev",
+        "kevin.gtfkd.com/vuln",
+        "kevin.gtfkd.com/api/vuln",
+        "kevin.gtfkd.com/rss",
+    ]
+    assert captured["timeout"]
+

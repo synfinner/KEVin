@@ -1,0 +1,82 @@
+"""HTTP cache validators and Cache-Control policy for public KEVin reads."""
+
+import hashlib
+
+from flask import request
+
+PUBLIC_CACHE_CONTROL = (
+    "public, max-age=300, stale-while-revalidate=60, stale-if-error=600"
+)
+UNCACHEABLE_CACHE_CONTROL = "no-store"
+
+
+def is_public_conditional_path(path: str) -> bool:
+    """Return whether a path is a public JSON or RSS cacheable resource.
+
+    Args:
+        path: Request path without the query string.
+
+    Returns:
+        True when the path is in the public conditional-GET set.
+    """
+    if path in {"/rss", "/kev", "/api/kev"}:
+        return True
+    if path.startswith("/kev/") or path.startswith("/api/kev/"):
+        return True
+    if path.startswith("/api/vuln/"):
+        return True
+    if path.startswith("/vuln/") and not path.endswith("/report"):
+        return True
+    return False
+
+
+def strong_etag_for_body(body: bytes) -> str:
+    """Return a strong quoted SHA-256 ETag for a serialized response body.
+
+    Args:
+        body: Uncompressed response bytes.
+
+    Returns:
+        A quoted strong ETag value.
+    """
+    return f'"{hashlib.sha256(body).hexdigest()}"'
+
+
+def apply_http_cache_headers(response):
+    """Attach cache validators and Cache-Control to the current response.
+
+    Successful public GET and HEAD responses receive a strong ETag and the
+    shared public Cache-Control policy. Matching If-None-Match validators
+    become 304 responses with an empty body. Errors, 429s, and redirects
+    are marked uncacheable.
+
+    Args:
+        response: Flask response produced by the current request.
+
+    Returns:
+        The same response, possibly converted to 304.
+    """
+    status = response.status_code
+    if status >= 400 or 300 <= status < 400:
+        response.headers["Cache-Control"] = UNCACHEABLE_CACHE_CONTROL
+        response.headers.pop("ETag", None)
+        return response
+
+    if request.method not in {"GET", "HEAD"}:
+        return response
+    if not is_public_conditional_path(request.path):
+        return response
+    if not 200 <= status < 300:
+        return response
+
+    if "ETag" not in response.headers:
+        response.set_etag(
+            hashlib.sha256(response.get_data()).hexdigest(),
+            weak=False,
+        )
+    response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
+    response.make_conditional(request)
+    if response.status_code == 304:
+        response.set_data(b"")
+        response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
+    return response

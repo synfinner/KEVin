@@ -34,6 +34,7 @@ from utils.cache_manager import (
     POINT_MISS_RATE_LIMIT,
     kev_cache as cache,
 )
+from utils.http_cache import apply_http_cache_headers
 from utils.sanitizer import (
     canonical_cve_arguments,
     normalize_cve_id,
@@ -172,6 +173,12 @@ def add_browser_security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     return response
+
+
+@app.after_request
+def add_http_cache_headers(response):
+    """Apply public ETags, conditional GETs, and Cache-Control policy."""
+    return apply_http_cache_headers(response)
 
 
 # Route for the root endpoint ("/")

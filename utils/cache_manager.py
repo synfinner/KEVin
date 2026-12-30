@@ -23,6 +23,7 @@ from redis.exceptions import RedisError
 
 from utils.backend_capacity import note_query_timeout
 from utils.cache_config import redis_client
+from utils.http_cache import strong_etag_for_body
 
 
 # Regular expression for safe cache keys
@@ -803,6 +804,11 @@ class CacheManager:
                 # Persist only essential headers to reduce cache footprint
                 content_type = value.headers.get("Content-Type")
                 minimal_headers = {"Content-Type": content_type} if content_type else {}
+                body = value.get_data()
+                if 200 <= value.status_code < 300:
+                    minimal_headers["ETag"] = value.headers.get(
+                        "ETag"
+                    ) or strong_etag_for_body(body)
                 value = {
                     "response_data": value.get_data(as_text=True),
                     "status": value.status_code,
