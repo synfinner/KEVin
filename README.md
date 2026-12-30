@@ -11,8 +11,9 @@ for `/kev` and `/api`, and browsers cache those responses for 5 minutes.
 Successful public JSON and RSS GETs also send a strong ETag and
 `Cache-Control: public, max-age=300, stale-while-revalidate=60, stale-if-error=600`.
 A matching `If-None-Match` request returns 304 with no body. After a
-successful KEV or NVD refresh, KEVin purges the cached `/kev`, `/api/kev`,
-`/vuln`, `/api/vuln`, and `/rss` prefixes for `kevin.gtfkd.com`.
+successful KEV or NVD refresh, KEVin drops the matching Redis entries and
+purges the cached `/kev`, `/api/kev`, `/vuln`, `/api/vuln`, and `/rss`
+prefixes for `kevin.gtfkd.com`.
 
 ### Status
 

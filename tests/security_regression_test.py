@@ -2845,12 +2845,13 @@ def test_cloudflare_purge_posts_hostname_prefixes(monkeypatch):
             """Return the Cloudflare success envelope."""
             return {"success": True}
 
-    def capture_post(url, headers=None, json=None, timeout=None):
+    def capture_post(url, headers=None, json=None, timeout=None, allow_redirects=True):
         """Record the purge request without contacting Cloudflare."""
         captured["url"] = url
         captured["headers"] = headers
         captured["json"] = json
         captured["timeout"] = timeout
+        captured["allow_redirects"] = allow_redirects
         return SuccessResponse()
 
     monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "test-purge-token")
@@ -2870,4 +2871,145 @@ def test_cloudflare_purge_posts_hostname_prefixes(monkeypatch):
         "kevin.gtfkd.com/rss",
     ]
     assert captured["timeout"]
+    assert captured["allow_redirects"] is False
+
+
+def test_cloudflare_purge_rejects_header_injection_tokens(monkeypatch):
+    """A token containing CR or LF is treated as unset and never sent."""
+    purge_module = importlib.import_module("utils.cloudflare_purge")
+    calls = []
+
+    def unexpected_post(*_args, **_kwargs):
+        """Fail if a purge request is sent with an unsafe token."""
+        calls.append(True)
+        raise AssertionError("purge requested with an unsafe token")
+
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "safe-prefix\r\nX-Injected: 1")
+    monkeypatch.setattr(purge_module.requests, "post", unexpected_post)
+
+    assert purge_module.purge_kevin_cache() is False
+    assert calls == []
+
+
+def test_public_get_replaces_an_etag_that_does_not_match_the_body(monkeypatch):
+    """A stored validator is ignored when it does not hash the current body."""
+    client, memory_redis, cache_module = _load_public_kevin_client(monkeypatch)
+    try:
+        first = client.get(
+            "/kev/exists?cve=CVE-2026-0001",
+            headers={"Host": "localhost"},
+        )
+        for key, payload in list(memory_redis.values.items()):
+            if not isinstance(payload, (bytes, bytearray)):
+                continue
+            try:
+                value = cache_module.deserialize_cache_entry(payload)
+            except Exception:
+                continue
+            if isinstance(value, dict) and "headers" in value:
+                value["headers"]["ETag"] = '"not-the-body-hash"'
+                memory_redis.values[key] = cache_module.serialize_cache_entry(value)
+        second = client.get(
+            "/kev/exists?cve=CVE-2026-0001",
+            headers={"Host": "localhost"},
+        )
+    finally:
+        sys.modules.pop("kevin", None)
+        sys.modules.pop("schema.api", None)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.headers["ETag"] == _strong_etag_for(second)
+    assert second.headers["ETag"] != '"not-the-body-hash"'
+
+
+def test_failed_if_match_is_not_cacheable(monkeypatch):
+    """A 412 from If-Match must not be stored by shared caches."""
+    client, _memory_redis, _cache_module = _load_public_kevin_client(monkeypatch)
+    try:
+        response = client.get(
+            "/kev/exists?cve=CVE-2026-0001",
+            headers={
+                "Host": "localhost",
+                "If-Match": '"not-the-current-etag"',
+            },
+        )
+    finally:
+        sys.modules.pop("kevin", None)
+        sys.modules.pop("schema.api", None)
+
+    assert response.status_code == 412
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_refresh_invalidates_origin_cache_without_dropping_rate_limits(monkeypatch):
+    """A successful refresh deletes public response keys and keeps rate counters."""
+    purge_module = importlib.import_module("utils.cloudflare_purge")
+
+    class ScanRedis:
+        """Record SCAN deletes against a tiny in-memory keyspace."""
+
+        def __init__(self):
+            self.values = {
+                "rss_feed_func_ab": b"rss",
+                "kev_data_CVE-2026-0001": b"kev",
+                "cve_data_CVE-2026-0001": b"cve",
+                "all_kev_vulns_func_cd": b"list",
+                "origin_rate_cve_point_miss_1": b"3",
+                "fill_rss_feed_func_ab": b"owner",
+            }
+            self.deleted = []
+
+        def scan_iter(self, match=None, count=None):
+            del count
+            prefix = match[:-1] if match and match.endswith("*") else match
+            for key in list(self.values):
+                if prefix is None or key.startswith(prefix):
+                    yield key
+
+        def delete(self, *keys):
+            removed = 0
+            for key in keys:
+                if key in self.values:
+                    del self.values[key]
+                    self.deleted.append(key)
+                    removed += 1
+            return removed
+
+    fake_redis = ScanRedis()
+    monkeypatch.setattr(purge_module, "_origin_redis", lambda: fake_redis)
+
+    assert purge_module.invalidate_origin_cache() is True
+    assert "rss_feed_func_ab" not in fake_redis.values
+    assert "kev_data_CVE-2026-0001" not in fake_redis.values
+    assert "cve_data_CVE-2026-0001" not in fake_redis.values
+    assert "all_kev_vulns_func_cd" not in fake_redis.values
+    assert fake_redis.values["origin_rate_cve_point_miss_1"] == b"3"
+    assert fake_redis.values["fill_rss_feed_func_ab"] == b"owner"
+
+
+def test_refresh_continues_when_origin_cache_invalidation_fails(monkeypatch, caplog):
+    """Redis invalidation errors are logged and do not fail the refresh."""
+    purge_module = importlib.import_module("utils.cloudflare_purge")
+
+    def broken_redis():
+        """Simulate a Redis outage during refresh."""
+        raise RuntimeError("redis unavailable")
+
+    monkeypatch.setattr(purge_module, "_origin_redis", broken_redis)
+    refresh_finished = {"ok": False}
+
+    def refresh():
+        """Stand in for a successful KEV data refresh."""
+        refresh_finished["ok"] = True
+        purge_module.invalidate_origin_cache()
+        return "refreshed"
+
+    with caplog.at_level(logging.WARNING):
+        result = refresh()
+
+    assert result == "refreshed"
+    assert refresh_finished["ok"] is True
+    assert "origin cache" in caplog.text.lower()
+
 

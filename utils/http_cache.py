@@ -69,14 +69,13 @@ def apply_http_cache_headers(response):
     if not 200 <= status < 300:
         return response
 
-    if "ETag" not in response.headers:
-        response.set_etag(
-            hashlib.sha256(response.get_data()).hexdigest(),
-            weak=False,
-        )
+    response.headers["ETag"] = strong_etag_for_body(response.get_data())
     response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
     response.make_conditional(request)
     if response.status_code == 304:
         response.set_data(b"")
         response.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
+    elif response.status_code >= 400:
+        response.headers["Cache-Control"] = UNCACHEABLE_CACHE_CONTROL
+        response.headers.pop("ETag", None)
     return response

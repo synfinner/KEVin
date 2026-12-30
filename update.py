@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 load_dotenv()
 import os
 
-from utils.cloudflare_purge import purge_kevin_cache
+from utils.cloudflare_purge import refresh_public_caches
 
 # MongoDB configuration
 MONGO_URI = os.getenv("MONGODB_URI_PROD")
@@ -46,6 +46,6 @@ if __name__ == "__main__":
     vulnerabilities = list(data_stream)
     if vulnerabilities and vulnerabilities[0] is not None:
         insert_data_to_mongodb(vulnerabilities)
-        purge_kevin_cache()
+        refresh_public_caches()
 
 client.close()
