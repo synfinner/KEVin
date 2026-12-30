@@ -6,7 +6,14 @@ The missing API for CISA's Known Exploited Vulnerabilities Catalog ([here](https
 
 Accessing KEVin can be done so at https://kevin.gtfkd.com/
 
-Rate limits are currently in place and caching is set to 3 hours at the edge.
+Rate limits are currently in place. The Cloudflare edge cache is 30 minutes
+for `/kev` and `/api`, and browsers cache those responses for 5 minutes.
+Successful public JSON and RSS GETs also send a strong ETag and
+`Cache-Control: public, max-age=300, stale-while-revalidate=60, stale-if-error=600`.
+A matching `If-None-Match` request returns 304 with no body. After a
+successful KEV or NVD refresh, KEVin drops the matching Redis entries and
+purges the cached `/kev`, `/api/kev`, `/vuln`, `/api/vuln`, and `/rss`
+prefixes for `kevin.gtfkd.com`.
 
 ### Status
 
@@ -47,9 +54,16 @@ FILL_LOCK_MAX_INFLIGHT=1024
 MAX_PAGE=100
 MAX_SKIP=2500
 CACHE_TTL_JITTER_RATIO=0.1
+CLOUDFLARE_API_TOKEN=
 ```
 
 Feel free to edit the mongodb in use or variable names. I have both in here since I work on prod and dev mongodbs for the hosted version of KEVin at kevin.gtfkd.com/*.
+
+`CLOUDFLARE_API_TOKEN` is optional. When it is set, a successful data
+refresh purges the KEVin hostname prefixes in zone
+`3aa021b5267f8aaefe963324423203f7`. Create the token with Zone Cache Purge
+permission on that zone only. Leave it empty to skip the purge. Never
+commit the token.
 
 `PUBLIC_BASE_URL` is the canonical public origin used in homepage metadata.
 `TRUSTED_HOSTS` is a comma-separated allowlist for accepted HTTP Host headers;

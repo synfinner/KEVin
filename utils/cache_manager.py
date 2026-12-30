@@ -23,6 +23,7 @@ from redis.exceptions import RedisError
 
 from utils.backend_capacity import note_query_timeout
 from utils.cache_config import redis_client
+from utils.http_cache import strong_etag_for_body
 
 
 # Regular expression for safe cache keys
@@ -182,6 +183,17 @@ class FillCapacityExceeded(FillInProgress):
 def is_negative_cache_value(value):
     """Return whether a cache payload represents a shared, stored miss."""
     return isinstance(value, dict) and value.get("kevin_negative") is True
+
+
+def _clone_cached_result(value):
+    """Copy a cached Flask response so later mutation cannot poison repeats."""
+    if isinstance(value, Response):
+        return Response(
+            response=value.get_data(),
+            status=value.status_code,
+            headers=value.headers,
+        )
+    return value
 
 
 def apply_ttl_jitter(timeout, key=None, ratio=None, rng=None):
@@ -726,7 +738,7 @@ class CacheManager:
                 self._local_repeat_entries.pop(safe_key, None)
                 return None
             self._local_repeat_entries.move_to_end(safe_key)
-            return value
+            return _clone_cached_result(value)
 
     def remember_local_repeat(self, key, value, timeout=None):
         """Remember one uncached response without writing a Redis key."""
@@ -741,7 +753,10 @@ class CacheManager:
             ]
             for stored_key in expired:
                 self._local_repeat_entries.pop(stored_key, None)
-            self._local_repeat_entries[safe_key] = (now + ttl, value)
+            self._local_repeat_entries[safe_key] = (
+                now + ttl,
+                _clone_cached_result(value),
+            )
             self._local_repeat_entries.move_to_end(safe_key)
             while len(self._local_repeat_entries) > self.local_repeat_max_entries:
                 self._local_repeat_entries.popitem(last=False)
@@ -803,6 +818,11 @@ class CacheManager:
                 # Persist only essential headers to reduce cache footprint
                 content_type = value.headers.get("Content-Type")
                 minimal_headers = {"Content-Type": content_type} if content_type else {}
+                body = value.get_data()
+                if 200 <= value.status_code < 300:
+                    minimal_headers["ETag"] = value.headers.get(
+                        "ETag"
+                    ) or strong_etag_for_body(body)
                 value = {
                     "response_data": value.get_data(as_text=True),
                     "status": value.status_code,

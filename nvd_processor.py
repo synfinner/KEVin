@@ -12,6 +12,8 @@ load_dotenv()
 import os
 from time import sleep
 
+from utils.cloudflare_purge import refresh_public_caches
+
 api_key = os.getenv("API_KEY")
 
 
@@ -213,6 +215,7 @@ def check_vuln_status():
 def main():
     nvd_processor()
     check_vuln_status()
+    refresh_public_caches()
 
 if __name__ == "__main__":
     main()

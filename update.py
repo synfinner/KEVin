@@ -9,6 +9,8 @@ from dotenv import load_dotenv
 load_dotenv()
 import os
 
+from utils.cloudflare_purge import refresh_public_caches
+
 # MongoDB configuration
 MONGO_URI = os.getenv("MONGODB_URI_PROD")
 DB_NAME = "kev"
@@ -41,6 +43,9 @@ def insert_data_to_mongodb(data):
 if __name__ == "__main__":
     # Stream and insert data
     data_stream = stream_data_from_url(DATA_URL)
-    insert_data_to_mongodb(data_stream)
+    vulnerabilities = list(data_stream)
+    if vulnerabilities and vulnerabilities[0] is not None:
+        insert_data_to_mongodb(vulnerabilities)
+        refresh_public_caches()
 
 client.close()
